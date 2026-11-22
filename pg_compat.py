@@ -24,6 +24,19 @@ SCHEMA = [
     'CREATE INDEX IF NOT EXISTS idx_schedule_cell_revision_store ON schedule_cell_revision(store_key,revision)',
     '''CREATE TABLE IF NOT EXISTS schedule_cell_change_log (id BIGSERIAL PRIMARY KEY,store_key TEXT NOT NULL,inst_id TEXT NOT NULL,revision INTEGER NOT NULL,changed_at DOUBLE PRECISION NOT NULL,changed_by TEXT NOT NULL DEFAULT '',session_id TEXT NOT NULL DEFAULT '',request_id TEXT NOT NULL DEFAULT '')''',
     'CREATE INDEX IF NOT EXISTS idx_schedule_cell_change_store_time ON schedule_cell_change_log(store_key,changed_at DESC)',
+    # Additive per-cell deltas. No existing kv_store rows are migrated or removed.
+    """CREATE TABLE IF NOT EXISTS schedule_cell_overlay (
+         store_key TEXT NOT NULL, inst_id TEXT NOT NULL,
+         instance_json TEXT, assignment_json TEXT,
+         is_locked BOOLEAN NOT NULL DEFAULT FALSE,
+         is_unplaced BOOLEAN NOT NULL DEFAULT FALSE,
+         instance_position BIGINT NOT NULL DEFAULT 0,
+         PRIMARY KEY(store_key, inst_id))""",
+    """CREATE TABLE IF NOT EXISTS schedule_overlay_meta (
+         store_key TEXT PRIMARY KEY, sync_meta_json TEXT NOT NULL,
+         locked_json TEXT NOT NULL, unplaced_json TEXT NOT NULL,
+         instance_order_json TEXT NOT NULL,
+         updated_at DOUBLE PRECISION NOT NULL)""",
 ]
 
 # Only the first successful storage connection in each Gunicorn process needs

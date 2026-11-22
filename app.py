@@ -14,6 +14,7 @@ import tempfile
 import select
 import sqlite3
 from pg_compat import pg_connect, pg_storage_exists
+import schedule_overlay
 import auth_store
 import re
 from collections import OrderedDict
@@ -36,6 +37,10 @@ DATA_DIR = os.environ.get("DATA_DIR") or ("/data" if "AMVERA" in os.environ else
 LEGACY_DATA_FILE = os.path.join(DATA_DIR, "storage.json")
 SQLITE_PATH = os.environ.get("SQLITE_PATH") or os.path.join(DATA_DIR, "raspisanie.db")
 USE_POSTGRES = bool(os.environ.get("DATABASE_URL", "").strip())
+# Shared PostgreSQL transaction lock used by hot-cell writes, full checkpoints
+# and the explicit rollback/export utility. Never take it outside a tx.
+SCHEDULE_PG_ADVISORY_LOCK = 76255214001
+# Deltas are additive and always reloaded if they exist; never silently ignore them.
 # Compatibility alias for old diagnostics/comments. SQLite is canonical from v1711.
 DATA_FILE = LEGACY_DATA_FILE
 BACKUP_DIR = os.path.join(DATA_DIR, "backups")
@@ -2049,7 +2054,9 @@ def _schedule_cell_revisions_get(store_key, inst_ids=None):
             conn.close()
     except Exception:
         app.logger.exception("failed to read schedule cell revisions")
-        return {}
+        # Never treat a failed revision lookup as revision zero: doing so
+        # could accept conflicting edits and silently overwrite a colleague.
+        raise
 
 
 def _schedule_cell_revisions_commit(store_key, revision_map, meta_by_id=None):
@@ -2191,7 +2198,11 @@ def _load_publication_snapshot(store_key, version_id):
 
 
 def _storage_exists():
-    return (pg_storage_exists(os.environ["DATABASE_URL"]) if USE_POSTGRES else (os.path.exists(SQLITE_PATH) or os.path.exists(LEGACY_DATA_FILE)))
+    # On PostgreSQL, an availability preflight opens an EXTRA connection before
+    # every save. An intermittent timeout then falsely looks like a missing
+    # database and leaves the caller waiting. _sqlite_connect() and load_store()
+    # verify the actual schema and data; they fail closed if the DB is absent.
+    return True if USE_POSTGRES else (os.path.exists(SQLITE_PATH) or os.path.exists(LEGACY_DATA_FILE))
 
 
 def _migrate_legacy_json_to_sqlite_if_needed():
@@ -2256,15 +2267,27 @@ def load_store():
         return _auth_overlay_store_for_request(dict(_store_cache["store"]))
     conn = _sqlite_connect()
     try:
+        if USE_POSTGRES:
+            # Read base and overlay using the SAME PostgreSQL snapshot. A
+            # concurrent full checkpoint must never produce a torn read.
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         rows = conn.execute("SELECT key, value_json FROM kv_store").fetchall()
+        parsed = {}
+        for key, value_json in rows:
+            try:
+                parsed[key] = json.loads(value_json)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"Storage value for {key!r} is corrupted: {exc}")
+        if USE_POSTGRES:
+            # If the base disappeared or changed type, never ignore durable
+            # deltas and present an empty/stale timetable as a valid project.
+            cells, marker = schedule_overlay.read_overlay(conn, "schedule-data-v2")
+            if cells or marker is not None:
+                parsed["schedule-data-v2"] = schedule_overlay.materialize(
+                    parsed.get("schedule-data-v2"), cells, marker,
+                )
     finally:
         conn.close()
-    parsed = {}
-    for key, value_json in rows:
-        try:
-            parsed[key] = json.loads(value_json)
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(f"SQLite value for {key!r} is corrupted: {exc}")
     # v1712: migrate old embedded version snapshots lazily on the first read.
     # This is non-destructive: snapshot bytes are inserted before the compact
     # project value replaces the old row.
@@ -2316,7 +2339,10 @@ def _latest_valid_backup_for_key(key):
 
 def _store_with_snapshots_for_backup(store):
     """Hydrate external publication snapshots into a portable JSON backup."""
-    out = copy.deepcopy(store)
+    # All mutations below replace dictionaries / scheduleVersions rows.  A deep
+    # copy of an entire 55+ MiB project needlessly duplicates hundreds of MiB
+    # of nested Python objects in the periodic backup worker.
+    out = dict(store)
     value = out.get("schedule-data-v2")
     if not isinstance(value, dict) or not isinstance(value.get("scheduleVersions"), list) or not (USE_POSTGRES or os.path.exists(SQLITE_PATH)):
         return out
@@ -2361,7 +2387,18 @@ def _write_json_backup_snapshot(store=None):
         # compresses several-fold, preventing the backup ring from filling /data.
         with os.fdopen(fd, "wb") as raw_f:
             with gzip.GzipFile(fileobj=raw_f, mode="wb", compresslevel=3) as gz_f:
-                gz_f.write(json.dumps(store, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                # Stream JSON into gzip: avoid allocating a second 55+ MiB
+                # serialized payload while the project and gzip are in RAM.
+                encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
+                parts, buffered = [], 0
+                for chunk in encoder.iterencode(store):
+                    parts.append(chunk)
+                    buffered += len(chunk)
+                    if buffered >= 65536:
+                        gz_f.write("".join(parts).encode("utf-8"))
+                        parts, buffered = [], 0
+                if parts:
+                    gz_f.write("".join(parts).encode("utf-8"))
             raw_f.flush()
             os.fsync(raw_f.fileno())
         os.replace(tmp, target)
@@ -2387,11 +2424,13 @@ def _backup_current_store():
 
 
 def _replace_sqlite_store(store, durable=True):
-    """Atomically replace the logical key/value store in one SQLite transaction."""
+    """Atomically replace canonical data and checkpoint pending cell overlays."""
     conn = _sqlite_connect()
     try:
         conn.execute("PRAGMA synchronous=" + ("FULL" if durable else "NORMAL"))
         conn.execute("BEGIN IMMEDIATE")
+        if USE_POSTGRES:
+            conn.execute("SELECT pg_advisory_xact_lock(?)", (SCHEDULE_PG_ADVISORY_LOCK,))
         existing = {row[0] for row in conn.execute("SELECT key FROM kv_store")}
         incoming = set(map(str, store.keys()))
         for key in existing - incoming:
@@ -2407,6 +2446,10 @@ def _replace_sqlite_store(store, durable=True):
                 "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
                 (str(key), payload, now),
             )
+            if USE_POSTGRES and str(key) == "schedule-data-v2":
+                # All pending manual-cell deltas have been materialized into
+                # this exact full JSON value; clear them in the SAME tx.
+                schedule_overlay.clear_overlay(conn, str(key))
         # User-management changes are committed with the matching project JSON.
         # Ordinary schedule saves do not touch the small credentials table.
         if USE_POSTGRES and has_request_context() and getattr(g, "auth_users_write", None) is not None:
@@ -2470,9 +2513,33 @@ def _save_store_key_fast(key, value, durable=False, revision_map=None, revision_
         value = complete_project(value)
         value = _authorize_user_changes({str(key): value})[str(key)]
     os.makedirs(DATA_DIR, exist_ok=True)
-    conn = _sqlite_connect()
     revision_map = {str(k): int(v) for k, v in (revision_map or {}).items() if str(k)}
     revision_meta_by_id = revision_meta_by_id or {}
+    if USE_POSTGRES and str(key) == "schedule-data-v2" and revision_map:
+        conn = _sqlite_connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("SELECT pg_advisory_xact_lock(?)", (SCHEDULE_PG_ADVISORY_LOCK,))
+            if conn.execute("SELECT 1 FROM kv_store WHERE key=?", (str(key),)).fetchone() is None:
+                raise RuntimeError("Refusing cell delta without existing canonical project")
+            # Critical optimization: write O(touched cells), not 55+ MiB.
+            # Cell overlays, revisions and audit trail commit together.
+            schedule_overlay.put_cells(conn, key, value, revision_map, revision_meta_by_id)
+            if has_request_context() and getattr(g, "auth_users_write", None) is not None:
+                auth_store.write_users_in_transaction(conn, g.auth_users_write)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        cached = dict(_store_cache.get("store") or {})
+        cached[str(key)] = value
+        _store_cache["mtime"] = None
+        _store_cache["store"] = cached
+        return value, True
+
+    conn = _sqlite_connect()
     revision_ledger_ok = True
     try:
         conn.execute("PRAGMA synchronous=" + ("FULL" if durable else "NORMAL"))
@@ -2488,35 +2555,31 @@ def _save_store_key_fast(key, value, durable=False, revision_map=None, revision_
         if USE_POSTGRES and has_request_context() and getattr(g, "auth_users_write", None) is not None:
             auth_store.write_users_in_transaction(conn, g.auth_users_write)
         if revision_map:
-            try:
-                for sid, revision in revision_map.items():
-                    meta = revision_meta_by_id.get(sid) if isinstance(revision_meta_by_id, dict) else {}
-                    meta = meta if isinstance(meta, dict) else {}
-                    by = str(meta.get("by") or "Пользователь")
-                    session_id = str(meta.get("sessionId") or "")
-                    request_id = str(meta.get("requestId") or "")
-                    conn.execute(
-                        """INSERT INTO schedule_cell_revision(store_key,inst_id,revision,updated_at,updated_by,request_id)
-                           VALUES(?,?,?,?,?,?)
-                           ON CONFLICT(store_key,inst_id) DO UPDATE SET
-                             revision=excluded.revision, updated_at=excluded.updated_at,
-                             updated_by=excluded.updated_by, request_id=excluded.request_id""",
-                        (str(key), sid, revision, now, by, request_id),
-                    )
-                    conn.execute(
-                        "INSERT INTO schedule_cell_change_log(store_key,inst_id,revision,changed_at,changed_by,session_id,request_id) VALUES(?,?,?,?,?,?,?)",
-                        (str(key), sid, revision, now, by, session_id, request_id),
-                    )
+            for sid, revision in revision_map.items():
+                meta = revision_meta_by_id.get(sid) if isinstance(revision_meta_by_id, dict) else {}
+                meta = meta if isinstance(meta, dict) else {}
+                by = str(meta.get("by") or "Пользователь")
+                session_id = str(meta.get("sessionId") or "")
+                request_id = str(meta.get("requestId") or "")
                 conn.execute(
-                    """DELETE FROM schedule_cell_change_log WHERE id IN (
-                         SELECT id FROM schedule_cell_change_log WHERE store_key=?
-                         ORDER BY id DESC LIMIT -1 OFFSET 20000
-                       )""",
-                    (str(key),),
+                    """INSERT INTO schedule_cell_revision(store_key,inst_id,revision,updated_at,updated_by,request_id)
+                       VALUES(?,?,?,?,?,?)
+                       ON CONFLICT(store_key,inst_id) DO UPDATE SET
+                         revision=excluded.revision, updated_at=excluded.updated_at,
+                         updated_by=excluded.updated_by, request_id=excluded.request_id""",
+                    (str(key), sid, revision, now, by, request_id),
                 )
-            except Exception:
-                revision_ledger_ok = False
-                app.logger.exception("schedule cell revision ledger write failed inside fast key save")
+                conn.execute(
+                    "INSERT INTO schedule_cell_change_log(store_key,inst_id,revision,changed_at,changed_by,session_id,request_id) VALUES(?,?,?,?,?,?,?)",
+                    (str(key), sid, revision, now, by, session_id, request_id),
+                )
+            conn.execute(
+                """DELETE FROM schedule_cell_change_log WHERE id IN (
+                     SELECT id FROM schedule_cell_change_log WHERE store_key=?
+                     ORDER BY id DESC LIMIT -1 OFFSET 20000
+                   )""",
+                (str(key),),
+            )
         conn.commit()
     except Exception:
         conn.rollback()
@@ -2828,6 +2891,12 @@ def _editor_read_project(key):
     conn = _sqlite_connect()
     try:
         row = conn.execute("SELECT updated_at FROM kv_store WHERE key=?", (key,)).fetchone()
+        if USE_POSTGRES and key == "schedule-data-v2":
+            overlay_row = conn.execute(
+                "SELECT updated_at FROM schedule_overlay_meta WHERE store_key=?", (key,)
+            ).fetchone()
+            if overlay_row:
+                row = overlay_row
     finally:
         conn.close()
     return project, str(row[0]) if row else "missing"
@@ -6305,7 +6374,7 @@ def _schedule_patch_batch_loop():
             successful = []
             try:
                 with _lock:
-                    if not _storage_exists():
+                    if not USE_POSTGRES and not _storage_exists():
                         raise FileNotFoundError("Хранилище отсутствует")
                     store = load_store()
                     raw = store.get(storage_key)
@@ -6716,9 +6785,16 @@ def _schedule_patch_batch_loop():
                         item["result"] = {"status": 404, "body": {"error": str(exc).strip("'")}}
             except Exception as exc:
                 app.logger.exception("schedule patch batch failed")
+                db_error = (_PgOperationalError is not None and isinstance(exc, _PgOperationalError))
                 for item in items:
                     if item.get("result") is None:
-                        item["result"] = {"status": 500, "body": {"error": f"Ошибка сохранения ячейки: {exc}"}}
+                        item["result"] = {
+                            "status": 503 if db_error else 500,
+                            "body": ({
+                                "error": "Связь с PostgreSQL прервалась. Состояние сохранения неизвестно; обновите расписание перед повтором.",
+                                "code": "STORAGE_UNAVAILABLE", "retryable": True,
+                            } if db_error else {"error": f"Ошибка сохранения ячейки: {exc}"}),
+                        }
             finally:
                 for item in items:
                     rid = str(item.get("requestId") or "")
@@ -8340,10 +8416,13 @@ def healthz():
     SQLite read here. Those diagnostics were useful interactively but can make
     the monitor itself time out exactly when the server is busy publishing.
     """
-    ready = bool(os.path.isdir(DATA_DIR) and (pg_storage_exists(os.environ["DATABASE_URL"]) if USE_POSTGRES else (os.path.exists(SQLITE_PATH) or os.path.exists(LEGACY_DATA_FILE))))
+    # Liveness must not create a new PostgreSQL connection every few seconds;
+    # actual database readiness is available at /api/storage-diagnostics.
+    ready = bool(os.path.isdir(DATA_DIR) and (USE_POSTGRES or os.path.exists(SQLITE_PATH) or os.path.exists(LEGACY_DATA_FILE)))
     response = jsonify({
         "ok": ready,
-        "storageReady": ready,
+        "storageReady": (None if USE_POSTGRES else ready),
+        "storageReadyChecked": not USE_POSTGRES,
         "buildId": APP_BUILD_ID if "APP_BUILD_ID" in globals() else "",
         "startedAt": PROCESS_STARTED_AT if "PROCESS_STARTED_AT" in globals() else None,
     })
