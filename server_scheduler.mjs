@@ -978,6 +978,29 @@ function linkedInPersonLoadRows(data, load) {
   const wanted = new Set([load.groupId, ...(load.streamGroupIds || [])].filter(Boolean));
   return loads.filter((row) => wanted.has(row.groupId) && row.subjectId === load.subjectId && row.teacherId === load.teacherId && row.typeId === load.typeId && Number(row.subgroup || 0) === Number(load.subgroup || 0));
 }
+// Canonical occurrence layer: used by graph validation and restored-card reconciliation.
+// Keep this identical to the frontend helper so a placement-options request
+// cannot crash with ReferenceError while handling stream participants.
+function canonicalRequirementLayer(inst) {
+  if (!inst) return "1";
+  if (inst.halfPair) return "H";
+  if (inst.requirementLayer != null && String(inst.requirementLayer)) return String(inst.requirementLayer);
+  const parseId = (raw) => {
+    const id = String(raw || "");
+    let m = id.match(/__L(\d+)(?:$|__)/); if (m) return String(Number(m[1]));
+    m = id.match(/__(\d+)(?:$|__)/); if (m) return String((Number(m[1]) || 0) + 1);
+    m = id.match(/__(?:LECTURE_STREAM|PRACTICAL_STREAM)_\d+_([^_]+)_/); if (m) return String(m[1]).replace(/^L/, "");
+    m = id.match(/__MANDO_(?:\d+_)?([^_]+)(?:$|__)/); if (m) return String(m[1]).replace(/^L/, "");
+    m = id.match(/__GRAPH_REPAIR_\d+_([^_]+)(?:$|__)/); if (m) return String(m[1]).replace(/^L/, "");
+    return "";
+  };
+  return parseId(inst.instId)
+    || parseId(inst.splitFromInstId)
+    || parseId(inst.graphDeltaFromInstId)
+    || parseId(inst.preservedFromInstId)
+    || "1";
+}
+
 // v1824: legacy stream instances may still contain a participant on weeks where
 // that participant no longer has this graph layer.  The current weekly graph is
 // authoritative; prune such stale participants from the client occurrence view.
