@@ -1,7 +1,7 @@
 /** Интерфейс редактора и публичного расписания; рабочие данные доступны после серверного входа. */
 import { authRequest } from "./auth.js";
 import { EDITOR_SECTIONS, editorTabSections, editorMissingSections, setEditorDeferred, editorBootstrapGet, editorHydrate, editorExportDownload } from "./editorTransport.js";
-import { useState, useEffect, useRef, useMemo, useDeferredValue, Fragment, startTransition } from "react";
+import { useState, useEffect, useRef, useMemo, useCallback, memo, useDeferredValue, Fragment, startTransition } from "react";
 import Papa from "papaparse";
 import * as XLSX from "xlsx-js-style";
 import { planExactBulkWeekCopy } from "./bulkWeekSnapshot.mjs";
@@ -943,7 +943,9 @@ function assignmentRoomIds(a) {
 }
 function assignmentRoomLabel(data, a) {
   if (a?.roomPending) return "Аудитория на уточнении";
-  return assignmentRoomIds(a).map((id) => data.rooms.find((r) => r.id === id)?.name).filter(Boolean).join(" + ");
+  // A manually named venue is only a label; it does not reserve a room from the directory.
+  const registered = assignmentRoomIds(a).map((id) => data.rooms.find((r) => r.id === id)?.name).filter(Boolean).join(" + ");
+  return registered || String(a?.manualRoomName || "").trim();
 }
 function assignmentUsesExternalRoom(data, a) {
   return assignmentRoomIds(a).some((id) => !!data.rooms.find((r) => r.id === id)?.isExternal);
@@ -10801,11 +10803,28 @@ function HoursPlanPanel({ data, set }) {
 
 function scheduleEventKind(inst) {
   const raw = String(inst?.eventKind || inst?.eventType || "event").toLowerCase();
-  return raw === "external_class" ? "external_class" : raw === "courses" || raw === "course" || raw === "курсы" ? "courses" : "event";
+  if (raw === "external_class") return "external_class";
+  if (["courses", "course", "курсы"].includes(raw)) return "courses";
+  if (["review", "просмотр"].includes(raw)) return "review";
+  return "event";
 }
 
 function scheduleEventLabel(inst) {
-  return scheduleEventKind(inst) === "external_class" ? "Занятие заочников" : scheduleEventKind(inst) === "courses" ? "Курсы" : "Мероприятие";
+  const kind = scheduleEventKind(inst);
+  return kind === "external_class" ? "Занятие заочников" : kind === "courses" ? "Курсы" : kind === "review" ? "Просмотр" : "Мероприятие";
+}
+function scheduleEventStyleSuffix(inst) {
+  const kind = scheduleEventKind(inst);
+  return kind === "courses" ? "course" : kind === "review" ? "review" : "";
+}
+function scheduleEventIcon(inst) {
+  const kind = scheduleEventKind(inst);
+  return kind === "courses" ? "📚" : kind === "review" ? "👁" : "📅";
+}
+function scheduleRoomMetaText(inst, assignment, room) {
+  if (inst?.format === "remote") return "дистанционно";
+  if (!room) return inst?.isScheduleEvent ? "" : "аудитория не назначена";
+  return assignment?.manualRoomName ? room : `ауд. ${room}`;
 }
 
 function lessonLabel(inst, data) {
@@ -11154,6 +11173,94 @@ function GroupGraphQuickModal({ data, groupId, currentWeek = 1, setGraphLoads, o
         <button type="button" className="btn ghost" disabled={saving} onClick={onClose}>Закрыть</button>
         <button type="button" className="btn ghost" disabled={saving || !dirty} onClick={() => saveDraft(false)}>{saving ? "Сохранение…" : "Сохранить"}</button>
         <button type="button" className="btn primary" disabled={saving} onClick={() => saveDraft(true)}>{saving ? "Сохранение…" : "Сохранить и закрыть"}</button>
+      </div>
+    </div>
+  </Modal>;
+}
+
+// The event form owns its editing draft. Typing into it must not re-render the
+// large timetable (potentially thousands of schedule cells) on every keystroke.
+const EventParticipantPicker = memo(function EventParticipantPicker({ title, items, selectedIds, onChange }) {
+  const selected = useMemo(() => new Set((selectedIds || []).map(String)), [selectedIds]);
+  return <div className="event-multi-block">
+    <b>{title}</b>
+    <div className="event-check-list">
+      {items.map((item) => {
+        const id = String(item.id);
+        const checked = selected.has(id);
+        return <label key={id} className={`event-check${checked ? " selected" : ""}`}>
+          <input type="checkbox" checked={checked} onChange={(e) => {
+            const next = new Set(selected);
+            if (e.target.checked) next.add(id); else next.delete(id);
+            onChange([...next]);
+          }}/><span>{item.name}</span>
+        </label>;
+      })}
+    </div>
+  </div>;
+});
+
+function ScheduleEventModal({ initialDraft, groups, teachers, rooms, totalWeeks, currentWeek, activeDays, onSave, onDelete, onClose }) {
+  const [draft, setDraft] = useState(() => ({...initialDraft}));
+  const [error, setError] = useState("");
+  const roomOptions = useMemo(() => [{value:"",label:"Без аудитории"}, ...rooms.map((r) => ({value:r.id,label:r.name}))], [rooms]);
+  const availableWeeks = useMemo(() => Array.from({length:totalWeeks},(_,i)=>i+1).filter((w)=>w>=Number(currentWeek || 1)), [totalWeeks,currentWeek]);
+  const changeGroups = useCallback((groupIds) => setDraft((d) => ({...d,groupIds})), []);
+  const changeTeachers = useCallback((teacherIds) => setDraft((d) => ({...d,teacherIds})), []);
+  const update = (name, value) => setDraft((d) => ({...d,[name]:value}));
+  const save = () => {
+    const title = String(draft.title || "").trim();
+    if (!title) {setError("Укажите название.");return;}
+    if (!(draft.groupIds||[]).length && !String(draft.externalGroupName||"").trim()) {setError("Выберите группу или впишите название группы.");return;}
+    if (!(draft.teacherIds||[]).length && !String(draft.externalTeacherNames||"").trim()) {setError("Выберите преподавателя или впишите стороннего преподавателя.");return;}
+    const start = clockMinutes(draft.startTime), end = clockMinutes(draft.endTime);
+    if (start == null || end == null || end <= start) {setError("Проверьте время начала и окончания мероприятия.");return;}
+    if (Number(draft.week) < Number(currentWeek || 1) && Number(draft.week) !== 1) {setError("Нельзя создавать мероприятие в уже прошедшей неделе.");return;}
+    setError("");
+    onSave(draft);
+  };
+  return <Modal title={draft.instId ? `Редактировать — ${scheduleEventLabel(draft)}` : "Новое мероприятие"} modalClass="schedule-event-modal" onClose={onClose}>
+    <div className="event-editor-body">
+      <div className="event-editor-grid event-editor-kind-grid">
+        <label className="field"><span>Тип</span><select value={draft.eventKind||"event"} onChange={(e)=>update("eventKind",e.target.value)}><option value="event">Мероприятие</option><option value="review">Просмотр</option><option value="courses">Курсы</option><option value="external_class">Пара для заочников</option></select></label>
+        <label className="field"><span>Название</span><input value={draft.title||""} onChange={(e)=>update("title",e.target.value)} placeholder={draft.eventKind==="courses"?"Например: Курсы повышения квалификации":draft.eventKind==="review"?"Например: Просмотр проектов 4 курса":"Например: День открытых дверей"}/></label>
+      </div>
+      <div className="event-editor-grid">
+        <label className="field"><span>Неделя</span><select value={draft.week} onChange={(e)=>update("week",Number(e.target.value))}>
+          {!availableWeeks.includes(Number(draft.week)) && <option value={draft.week}>Неделя {draft.week}</option>}
+          {availableWeeks.map((w)=><option key={w} value={w}>Неделя {w}</option>)}
+        </select></label>
+        <label className="field"><span>День</span><select value={draft.day} onChange={(e)=>update("day",Number(e.target.value))}>
+          {activeDays.map((d)=><option key={d} value={d}>{DAY_LABELS_FULL[d]}</option>)}
+        </select></label>
+        <label className="field"><span>Начало</span><input type="time" value={draft.startTime||""} onChange={(e)=>update("startTime",e.target.value)}/></label>
+        <label className="field"><span>Окончание</span><input type="time" value={draft.endTime||""} onChange={(e)=>update("endTime",e.target.value)}/></label>
+        <div className="field event-room-field">
+          <span>Место проведения (необязательно)</span>
+          <div className="event-room-choice">
+            <div className="field event-room-manual">
+              <span>Вписать любое место проведения</span>
+              <input aria-label="Место проведения вне справочника аудиторий" value={draft.manualRoomName||""} onChange={(e)=>setDraft((d)=>({...d,manualRoomName:e.target.value,roomId:""}))} placeholder="Например: выставочный зал, музей, ДК или любой адрес"/>
+            </div>
+            <div className="field event-room-registered">
+              <span>Или выбрать аудиторию из справочника</span>
+              <SearchableSelect value={draft.roomId||""} onChange={(roomId)=>setDraft((d)=>({...d,roomId,manualRoomName:""}))} options={roomOptions} placeholder="Аудитория (необязательно)"/>
+            </div>
+          </div>
+          <small className="muted">Можно оставить место пустым. Вписанное вручную место отображается в карточке и не бронирует аудиторию колледжа.</small>
+        </div>
+      </div>
+      <EventParticipantPicker title="Группы из справочника" items={groups} selectedIds={draft.groupIds||[]} onChange={changeGroups}/>
+      <label className="field event-manual-field"><span>Другие группы — вписать вручную (по одной в строке или через запятую)</span><textarea rows={2} value={draft.externalGroupName||""} onChange={(e)=>update("externalGroupName",e.target.value)} placeholder="Например: 2-КТЗ-1, приглашённая группа"/></label>
+      <EventParticipantPicker title="Преподаватели из справочника" items={teachers} selectedIds={draft.teacherIds||[]} onChange={changeTeachers}/>
+      <label className="field event-manual-field"><span>Сторонние преподаватели / ведущие — вписать вручную (по одному в строке или через запятую)</span><textarea rows={2} value={draft.externalTeacherNames||""} onChange={(e)=>update("externalTeacherNames",e.target.value)} placeholder="Например: Иванов Иван Иванович, приглашённый эксперт"/></label>
+      <div className="notice event-notice">Время может быть любым. Мероприятие занимает пересекающиеся строки расписания, но не включается в учебную нагрузку. Аудитория необязательна; ручное место отображается в карточке без бронирования кабинета.</div>
+      {error && <div role="alert" className="manual-error"><AlertTriangle size={14}/>{error}</div>}
+      <div className="modal-actions">
+        {draft.instId && <button className="btn danger" onClick={()=>{if(window.confirm("Удалить мероприятие из расписания?"))onDelete(draft.instId);}}>Удалить</button>}
+        <span className="spacer"/>
+        <button className="btn ghost" onClick={onClose}>Отмена</button>
+        <button className="btn primary" onClick={save}>Сохранить</button>
       </div>
     </div>
   </Modal>;
@@ -16508,6 +16615,7 @@ function SchedulePanel({ data, set, generating, generationStatus, onGenerate, on
         groupIds: [...new Set(streamGroups(first).map(String))],
         teacherIds: instanceTeacherIds(first),
         roomId: String(a.roomId || ""),
+        manualRoomName: String(a.manualRoomName || first.eventRoomName || ""),
         day: Number(a.day ?? day ?? 0),
         week: Number((first.customWeeks || [scheduleWeek])[0] || scheduleWeek),
         startTime: String(first.eventStartTime || "12:00"),
@@ -16528,6 +16636,7 @@ function SchedulePanel({ data, set, generating, generationStatus, onGenerate, on
       groupIds: groupId ? [String(groupId)] : [],
       teacherIds: [],
       roomId: "",
+      manualRoomName: "",
       day: Number(day ?? 0),
       week: Number(scheduleWeek || currentWeekGuess || 1),
       startTime: fmt(defaultRange?.start, "12:00"),
@@ -16535,20 +16644,19 @@ function SchedulePanel({ data, set, generating, generationStatus, onGenerate, on
     });
   };
 
-  const saveScheduleEvent = () => {
-    if (!sched || !scheduleEventEditor) return;
-    const d = scheduleEventEditor;
+  const saveScheduleEvent = (d) => {
+    if (!sched || !d) return;
     const title = String(d.title || "").trim();
     const groupIds = [...new Set((d.groupIds || []).map(String).filter(Boolean))];
     const teacherIds = [...new Set((d.teacherIds || []).map(String).filter(Boolean))];
     const roomId = String(d.roomId || "");
+    const manualRoomName = roomId ? "" : String(d.manualRoomName || "").trim();
     const week = Number(d.week || scheduleWeek || 1);
     const startM = clockMinutes(d.startTime), endM = clockMinutes(d.endTime);
 
     if (!title) { setManualError("Укажите название."); return; }
     if (!groupIds.length && !String(d.externalGroupName||"").trim()) { setManualError("Выберите группу или впишите название группы."); return; }
     if (!teacherIds.length && !String(d.externalTeacherNames||"").trim()) { setManualError("Выберите преподавателя или впишите стороннего преподавателя."); return; }
-    if (!roomId) { setManualError("Выберите аудиторию."); return; }
     if (startM == null || endM == null || endM <= startM) { setManualError("Проверьте время начала и окончания мероприятия."); return; }
     if (week < Number(currentWeekGuess || 1) && week !== 1) { setManualError("Нельзя создавать мероприятие в уже прошедшей неделе."); return; }
 
@@ -16579,6 +16687,7 @@ function SchedulePanel({ data, set, generating, generationStatus, onGenerate, on
         isScheduleEvent: true,
         nonEducational: true, // Записи заочников пока не являются записью учебной нагрузки
         eventTitle: title,
+        eventRoomName: manualRoomName,
         externalGroupName: String(d.externalGroupName||"").trim(),
         externalTeacherNames: String(d.externalTeacherNames||"").trim(),
         eventKind: String(d.eventKind || "event"),
@@ -16611,7 +16720,7 @@ function SchedulePanel({ data, set, generating, generationStatus, onGenerate, on
         blockMode: "event-time-span",
       };
       newInstances.push(inst);
-      newAssignments[instId] = { day:Number(d.day), period:Number(period), roomId, extraRoomId:null, half:null, manualEvent:true };
+      newAssignments[instId] = { day:Number(d.day), period:Number(period), roomId:roomId||null, manualRoomName, extraRoomId:null, half:null, manualEvent:true };
     });
 
     const oldSet = new Set(oldIds);
@@ -20792,9 +20901,9 @@ ${check.reason || "Конфликт расписания"}
                   const room=assignmentRoomLabel(data,cell.a)||"";
                   const ws=weeksForParityCell(cell.inst,day,p,parity);
                   const specialClass = scheduleSpecialClass(data, cell.a, viewKind === "group" ? viewId : cell.inst.groupId, day, "", parity);
-                  return <div key={scheduleRenderKey(cell.inst)+"_"+parity} className={"lesson-chip parity-lesson-chip" + (cell.inst.format === "remote" ? " remote-chip" : "") + specialClass} onClick={()=>setInspecting(cell.inst.instId)}>
-                    <div className="lesson-subject">{subj}{cell.inst.isScheduleEvent && <span className={`event-badge${scheduleEventKind(cell.inst)==="courses"?" course":""}`}>{scheduleEventLabel(cell.inst)}</span>}{!cell.inst.isScheduleEvent && scheduleSubgroupLabel(data, cell.inst, viewKind === "group" ? viewId : "")}<span className="week-badge">недели: {compactWeekNumbers(ws)}</span></div>
-                    <div className="lesson-meta">{viewKind!=="teacher"&&<span>{teacher ? <button type="button" className="teacher-peek-link" onClick={(e) => { e.stopPropagation(); openTeacherFromGroupCard(cell.subOverride?.teacherId||cell.inst.teacherId); }} title="Перейти к расписанию преподавателя в админке на этой же неделе">{teacher}</button> : teacher}</span>}{viewKind!=="group"&&<span>{group}</span>}{viewKind!=="room"&&<span>{cell.inst.format==="remote"?"дистанционно":`ауд. ${room}`}</span>}<span className="lesson-type">{type}</span>{assignmentUsesExternalRoom(data,cell.a)&&<span className="special-place-badge">↗ Вознесенский пр., 44</span>}{viewKind === "group" && viewId && groupHasCustomBellDay(data,viewId,day,"",parity)&&<span className="special-time-badge">🕐 смещённые звонки</span>}</div>
+                  return <div key={scheduleRenderKey(cell.inst)+"_"+parity} className={"lesson-chip parity-lesson-chip" + (cell.inst.isScheduleEvent ? ` schedule-event-chip${scheduleEventStyleSuffix(cell.inst) ? ` schedule-${scheduleEventStyleSuffix(cell.inst)}-chip` : ""}` : "") + (cell.inst.format === "remote" ? " remote-chip" : "") + specialClass} onClick={()=>setInspecting(cell.inst.instId)}>
+                    <div className="lesson-subject">{subj}{cell.inst.isScheduleEvent && <span className={`event-badge${scheduleEventStyleSuffix(cell.inst) ? ` ${scheduleEventStyleSuffix(cell.inst)}` : ""}`}>{scheduleEventLabel(cell.inst)}</span>}{!cell.inst.isScheduleEvent && scheduleSubgroupLabel(data, cell.inst, viewKind === "group" ? viewId : "")}<span className="week-badge">недели: {compactWeekNumbers(ws)}</span></div>
+                    <div className="lesson-meta">{viewKind!=="teacher"&&<span>{teacher ? <button type="button" className="teacher-peek-link" onClick={(e) => { e.stopPropagation(); openTeacherFromGroupCard(cell.subOverride?.teacherId||cell.inst.teacherId); }} title="Перейти к расписанию преподавателя в админке на этой же неделе">{teacher}</button> : teacher}</span>}{viewKind!=="group"&&<span>{group}</span>}{viewKind!=="room"&&scheduleRoomMetaText(cell.inst,cell.a,room)&&<span>{scheduleRoomMetaText(cell.inst,cell.a,room)}</span>}<span className="lesson-type">{type}</span>{assignmentUsesExternalRoom(data,cell.a)&&<span className="special-place-badge">↗ Вознесенский пр., 44</span>}{viewKind === "group" && viewId && groupHasCustomBellDay(data,viewId,day,"",parity)&&<span className="special-time-badge">🕐 смещённые звонки</span>}</div>
                   </div>;
                 })}
               </td>;
@@ -21822,7 +21931,7 @@ th{background:#1E3A5F;color:#ffffff;}
                           return (
                             <div key={scheduleRenderKey(cell.inst)}
                               draggable={manualMode && !selectedWeekIsPastImmutable && !cell.subOverride?.substituted}
-                              className={"lesson-chip" + (cell.inst.isScheduleEvent ? ` schedule-event-chip${scheduleEventKind(cell.inst)==="courses"?" schedule-course-chip":""}` : "") + (cell.inst.format === "remote" ? " remote-chip" : "") + scheduleSpecialClass(data, cell.a, viewKind === "group" ? viewId : cell.inst.groupId, day, practiceDate || "") + (cell.subOverride?.substituted ? " substituted" : "") + (violatesAvailability ? " availability-warn" : "") + (concurrentTeacher.length ? " teacher-concurrent-warn" : "") + (concurrentRoom.length ? " room-concurrent-warn" : "") + (outsideGraph ? " off-graph-warn" : "") + (groupOverlap?.ids?.has(String(cell.inst.instId)) ? " group-overlap-chip" : "") + (cell.inst.halfPair ? ` half-pair-chip half-${cell.a?.half ?? 0}` : "") + (manualMode ? " schedule-draggable" : "") + (draggingLessonRef.current===cell.inst.instId ? " schedule-dragging" : "")}
+                              className={"lesson-chip" + (cell.inst.isScheduleEvent ? ` schedule-event-chip${scheduleEventStyleSuffix(cell.inst) ? ` schedule-${scheduleEventStyleSuffix(cell.inst)}-chip` : ""}` : "") + (cell.inst.format === "remote" ? " remote-chip" : "") + scheduleSpecialClass(data, cell.a, viewKind === "group" ? viewId : cell.inst.groupId, day, practiceDate || "") + (cell.subOverride?.substituted ? " substituted" : "") + (violatesAvailability ? " availability-warn" : "") + (concurrentTeacher.length ? " teacher-concurrent-warn" : "") + (concurrentRoom.length ? " room-concurrent-warn" : "") + (outsideGraph ? " off-graph-warn" : "") + (groupOverlap?.ids?.has(String(cell.inst.instId)) ? " group-overlap-chip" : "") + (cell.inst.halfPair ? ` half-pair-chip half-${cell.a?.half ?? 0}` : "") + (manualMode ? " schedule-draggable" : "") + (draggingLessonRef.current===cell.inst.instId ? " schedule-dragging" : "")}
                               onDragStart={(e)=>{if(!manualMode||selectedWeekIsPastImmutable||cell.subOverride?.substituted){e.preventDefault();return;}e.stopPropagation();setManualError("");draggingLessonRef.current=cell.inst.instId;announceScheduleEditing(day,p,cellGroupId,true);e.dataTransfer.effectAllowed="move";e.dataTransfer.setData("text/plain",cell.inst.instId);}}
                               onDragEnd={()=>{draggingLessonRef.current=null;setDragOverSlot(null);announceScheduleEditing(day,p,cellGroupId,false);}}
                               onClick={(e) => { if (manualMode && cells.length > 1) { e.stopPropagation(); setInspecting(cell.inst.instId); } }}>
@@ -21849,7 +21958,7 @@ th{background:#1E3A5F;color:#ffffff;}
                                     })}
                                   </span>
                                 ) : viewKind !== "group" ? <span>{group}</span> : null}
-                                {viewKind !== "room" && <span>{cell.inst.format === "remote" ? "дистанционно" : `ауд. ${room}`}</span>}
+                                {viewKind !== "room" && scheduleRoomMetaText(cell.inst,cell.a,room) && <span>{scheduleRoomMetaText(cell.inst,cell.a,room)}</span>}
                                 <span className="lesson-type">{type}</span>
                                 {assignmentUsesExternalRoom(data,cell.a)&&<span className="special-place-badge">↗ Вознесенский пр., 44</span>}
                                 {viewKind === "group" && viewId && groupHasCustomBellDay(data,viewId,day,practiceDate||"")&&<span className="special-time-badge">🕐 смещённые звонки</span>}
@@ -21970,14 +22079,14 @@ th{background:#1E3A5F;color:#ffffff;}
                           const outsideGraph = graphStatus.kind !== "ok";
                         return <div key={cell.inst.instId}
                           draggable={manualMode && !selectedWeekIsPastImmutable && !cell.subOverride?.substituted}
-                          className={"lesson-chip" + (cell.inst.isScheduleEvent ? ` schedule-event-chip${scheduleEventKind(cell.inst)==="courses"?" schedule-course-chip":""}` : "") + (cell.inst.format === "remote" ? " remote-chip" : "") + scheduleSpecialClass(data, cell.a, group.id, day, practiceDate || "") + (cell.subOverride?.substituted ? " substituted" : "") + (violatesAvailability ? " availability-warn" : "") + (concurrentTeacher.length ? " teacher-concurrent-warn" : "") + (concurrentRoom.length ? " room-concurrent-warn" : "") + (outsideGraph ? " off-graph-warn" : "") + (groupOverlap?.ids?.has(String(cell.inst.instId)) ? " group-overlap-chip" : "") + (cell.inst.halfPair ? ` half-pair-chip half-${cell.a?.half ?? 0}` : "") + (manualMode ? " schedule-draggable" : "") + (draggingLessonRef.current===cell.inst.instId ? " schedule-dragging" : "")}
+                          className={"lesson-chip" + (cell.inst.isScheduleEvent ? ` schedule-event-chip${scheduleEventStyleSuffix(cell.inst) ? ` schedule-${scheduleEventStyleSuffix(cell.inst)}-chip` : ""}` : "") + (cell.inst.format === "remote" ? " remote-chip" : "") + scheduleSpecialClass(data, cell.a, group.id, day, practiceDate || "") + (cell.subOverride?.substituted ? " substituted" : "") + (violatesAvailability ? " availability-warn" : "") + (concurrentTeacher.length ? " teacher-concurrent-warn" : "") + (concurrentRoom.length ? " room-concurrent-warn" : "") + (outsideGraph ? " off-graph-warn" : "") + (groupOverlap?.ids?.has(String(cell.inst.instId)) ? " group-overlap-chip" : "") + (cell.inst.halfPair ? ` half-pair-chip half-${cell.a?.half ?? 0}` : "") + (manualMode ? " schedule-draggable" : "") + (draggingLessonRef.current===cell.inst.instId ? " schedule-dragging" : "")}
                           onDragStart={(e)=>{if(!manualMode||selectedWeekIsPastImmutable||cell.subOverride?.substituted){e.preventDefault();return;}e.stopPropagation();setManualError("");draggingLessonRef.current=cell.inst.instId;announceScheduleEditing(day,p,group.id,true);e.dataTransfer.effectAllowed="move";e.dataTransfer.setData("text/plain",cell.inst.instId);}}
                           onDragEnd={()=>{draggingLessonRef.current=null;setDragOverSlot(null);announceScheduleEditing(day,p,group.id,false);}}
                           onClick={(e)=>{ if(manualMode && cells.length>1){ e.stopPropagation(); setInspecting(cell.inst.instId); } }}>
-                          <div className="lesson-subject">{subj}{cell.inst.isScheduleEvent && <span className={`event-badge${scheduleEventKind(cell.inst)==="courses"?" course":""}`}>{scheduleEventLabel(cell.inst)}</span>}{!cell.inst.isScheduleEvent && scheduleSubgroupLabel(data, cell.inst, group.id)}{cell.inst.halfPair && <span className="half-pair-badge">1 ак.ч. · {(cell.a?.half ?? 0) + 1}-я половина</span>}{manualMode && <span className="drag-mini-handle" title="Перетащить на другой слот">⋮⋮</span>}{cellPeer && <span className="schedule-peer-initials" title={`${cellPeer.name||cellPeer.login||"Коллега"} сейчас работает с этой парой`}>{schedulePeerInitials(cellPeer)}</span>}</div>
+                          <div className="lesson-subject">{subj}{cell.inst.isScheduleEvent && <span className={`event-badge${scheduleEventStyleSuffix(cell.inst) ? ` ${scheduleEventStyleSuffix(cell.inst)}` : ""}`}>{scheduleEventLabel(cell.inst)}</span>}{!cell.inst.isScheduleEvent && scheduleSubgroupLabel(data, cell.inst, group.id)}{cell.inst.halfPair && <span className="half-pair-badge">1 ак.ч. · {(cell.a?.half ?? 0) + 1}-я половина</span>}{manualMode && <span className="drag-mini-handle" title="Перетащить на другой слот">⋮⋮</span>}{cellPeer && <span className="schedule-peer-initials" title={`${cellPeer.name||cellPeer.login||"Коллега"} сейчас работает с этой парой`}>{schedulePeerInitials(cellPeer)}</span>}</div>
                           <div className="lesson-meta">
                             <span>{teacher ? <button type="button" className="teacher-peek-link" onClick={(e) => { e.stopPropagation(); openTeacherFromGroupCard(cell.subOverride?.teacherId||cell.inst.teacherId); }} title="Перейти к расписанию преподавателя в админке на этой же неделе">{teacher}</button> : teacher}</span>
-                            <span>{cell.inst.format === "remote" ? "дистанционно" : `ауд. ${room}`}</span>
+                            {scheduleRoomMetaText(cell.inst,cell.a,room) && <span>{scheduleRoomMetaText(cell.inst,cell.a,room)}</span>}
                             <span className="lesson-type">{type}</span>
                             {assignmentUsesExternalRoom(data,cell.a)&&<span className="special-place-badge">↗ Вознесенский пр., 44</span>}
                             {rowHasCustomBell&&<span className="special-time-badge">🕐 смещённые звонки</span>}
@@ -22017,15 +22126,15 @@ th{background:#1E3A5F;color:#ffffff;}
                       const {subj,type}=lessonLabel(cell.inst,data);
                       const groups=instanceGroupNames(data,cell.inst).join(", ") || byId(data.groups,cell.inst.groupId)?.name || "";
                       const teacher=cell.inst.isScheduleEvent ? instanceTeacherNames(data,cell.inst).join(", ") : (byId(data.teachers,cell.subOverride?.teacherId||cell.inst.teacherId)?.name||"");
-                      const room=cell.inst.format==="remote"?"дистанционно":(assignmentRoomLabel(data,cell.a)?`ауд. ${assignmentRoomLabel(data,cell.a)}`:"");
+                      const room=scheduleRoomMetaText(cell.inst,cell.a,assignmentRoomLabel(data,cell.a));
                       const graphStatus = weekScope === "week" ? graphStatusForInstanceWeek(cell.inst, scheduleWeek) : {kind:"ok"};
                           const outsideGraph = graphStatus.kind !== "ok";
                       if(cell.subOverride?.cancelled) return <div key={scheduleRenderKey(cell.inst)} className="lesson-chip cancelled-chip"><span>Занятие отменено</span><span className="sub-badge cancel">отмена</span></div>;
-                      return <div key={scheduleRenderKey(cell.inst)} className={`lesson-chip${cell.inst.isScheduleEvent?` schedule-event-chip${scheduleEventKind(cell.inst)==="courses"?" schedule-course-chip":""}`:""}${cell.inst.format==="remote"?" remote-chip":""}${cell.subOverride?.substituted?" substituted":""}${outsideGraph?" off-graph-warn":""}`} onClick={()=>manualMode&&setInspecting(cell.inst.instId)}>
-                        <div className="lesson-subject">{subj}{cell.inst.isScheduleEvent && <span className={`event-badge${scheduleEventKind(cell.inst)==="courses"?" course":""}`}>{scheduleEventLabel(cell.inst)}</span>}{!cell.inst.isScheduleEvent && scheduleSubgroupLabel(data, cell.inst)}</div>
+                      return <div key={scheduleRenderKey(cell.inst)} className={`lesson-chip${cell.inst.isScheduleEvent?` schedule-event-chip${scheduleEventStyleSuffix(cell.inst) ? ` schedule-${scheduleEventStyleSuffix(cell.inst)}-chip` : ""}`:""}${cell.inst.format==="remote"?" remote-chip":""}${cell.subOverride?.substituted?" substituted":""}${outsideGraph?" off-graph-warn":""}`} onClick={()=>manualMode&&setInspecting(cell.inst.instId)}>
+                        <div className="lesson-subject">{subj}{cell.inst.isScheduleEvent && <span className={`event-badge${scheduleEventStyleSuffix(cell.inst) ? ` ${scheduleEventStyleSuffix(cell.inst)}` : ""}`}>{scheduleEventLabel(cell.inst)}</span>}{!cell.inst.isScheduleEvent && scheduleSubgroupLabel(data, cell.inst)}</div>
                         <div className="lesson-meta">
                           <span>{groups}</span>
-                          {viewKind === "allTeachers" ? <span>{room}</span> : <span>{teacher}</span>}
+                          {viewKind === "allTeachers" ? (room ? <span>{room}</span> : null) : <span>{teacher}</span>}
                           <span className="lesson-type">{type}</span>
                         </div>
                         {outsideGraph&&<div className="off-graph-note"><AlertTriangle size={12}/> {graphMismatchShortLabel(graphStatus)}</div>}
@@ -22605,57 +22714,18 @@ th{background:#1E3A5F;color:#ffffff;}
         </Modal>;
       })()}
 
-      {scheduleEventEditor && <Modal title={scheduleEventEditor.instId ? "Редактировать мероприятие" : "Новое мероприятие"} modalClass="schedule-event-modal" onClose={()=>setScheduleEventEditor(null)}>
-        <div className="event-editor-body">
-          <div className="event-editor-grid event-editor-kind-grid">
-            <label className="field"><span>Тип</span><select value={scheduleEventEditor.eventKind||"event"} onChange={(e)=>setScheduleEventEditor((x)=>({...x,eventKind:e.target.value}))}><option value="event">Мероприятие</option><option value="courses">Курсы</option><option value="external_class">Пара для заочников</option></select></label>
-            <label className="field"><span>Название</span><input value={scheduleEventEditor.title||""} onChange={(e)=>setScheduleEventEditor((x)=>({...x,title:e.target.value}))} placeholder={scheduleEventEditor.eventKind==="courses"?"Например: Курсы повышения квалификации":"Например: День открытых дверей"}/></label>
-          </div>
-
-
-          <div className="event-editor-grid">
-            <label className="field"><span>Неделя</span><select value={scheduleEventEditor.week} onChange={(e)=>setScheduleEventEditor((x)=>({...x,week:Number(e.target.value)}))}>
-              {Array.from({length:totalWeeksInSchedule||0},(_,i)=>i+1).filter((w)=>w>=Number(currentWeekGuess||1)).map((w)=><option key={w} value={w}>Неделя {w}</option>)}
-            </select></label>
-            <label className="field"><span>День</span><select value={scheduleEventEditor.day} onChange={(e)=>setScheduleEventEditor((x)=>({...x,day:Number(e.target.value)}))}>
-              {activeDayIndices.map((d)=><option key={d} value={d}>{DAY_LABELS_FULL[d]}</option>)}
-            </select></label>
-            <label className="field"><span>Начало</span><input type="time" value={scheduleEventEditor.startTime||""} onChange={(e)=>setScheduleEventEditor((x)=>({...x,startTime:e.target.value}))}/></label>
-            <label className="field"><span>Окончание</span><input type="time" value={scheduleEventEditor.endTime||""} onChange={(e)=>setScheduleEventEditor((x)=>({...x,endTime:e.target.value}))}/></label>
-            <label className="field event-room-field"><span>Аудитория</span><SearchableSelect value={scheduleEventEditor.roomId||""} onChange={(roomId)=>setScheduleEventEditor((x)=>({...x,roomId}))} options={(data.rooms||[]).map((r)=>({value:r.id,label:r.name}))} placeholder="Выберите аудиторию…"/></label>
-          </div>
-
-          <div className="event-multi-block">
-            <b>Группы из справочника</b>
-            <div className="event-check-list">
-              {(data.groups||[]).map((g)=>{
-                const checked=(scheduleEventEditor.groupIds||[]).includes(String(g.id));
-                return <label key={g.id} className={`event-check${checked?" selected":""}`}><input type="checkbox" checked={checked} onChange={(e)=>setScheduleEventEditor((x)=>({...x,groupIds:e.target.checked?[...new Set([...(x.groupIds||[]),String(g.id)])]:(x.groupIds||[]).filter((id)=>String(id)!==String(g.id))}))}/><span>{g.name}</span></label>;
-              })}
-            </div>
-            <label className="field event-manual-field"><span>Другие группы — вписать вручную (по одной в строке или через запятую)</span><textarea rows={2} value={scheduleEventEditor.externalGroupName||""} onChange={(e)=>setScheduleEventEditor((x)=>({...x,externalGroupName:e.target.value}))} placeholder="Например: 2-КТЗ-1, приглашённая группа"/></label>
-          </div>
-
-          <div className="event-multi-block">
-            <b>Преподаватели из справочника</b>
-            <div className="event-check-list">
-              {(data.teachers||[]).map((t)=>{
-                const checked=(scheduleEventEditor.teacherIds||[]).includes(String(t.id));
-                return <label key={t.id} className={`event-check${checked?" selected":""}`}><input type="checkbox" checked={checked} onChange={(e)=>setScheduleEventEditor((x)=>({...x,teacherIds:e.target.checked?[...new Set([...(x.teacherIds||[]),String(t.id)])]:(x.teacherIds||[]).filter((id)=>String(id)!==String(t.id))}))}/><span>{t.name}</span></label>;
-              })}
-            </div>
-            <label className="field event-manual-field"><span>Сторонние преподаватели / ведущие — вписать вручную (по одному в строке или через запятую)</span><textarea rows={2} value={scheduleEventEditor.externalTeacherNames||""} onChange={(e)=>setScheduleEventEditor((x)=>({...x,externalTeacherNames:e.target.value}))} placeholder="Например: Иванов Иван Иванович, приглашённый эксперт"/></label>
-          </div>
-
-          <div className="notice event-notice">Время может быть любым. Система сама определит, какие строки учебных пар пересекаются с интервалом, и займёт их у выбранных групп, штатных преподавателей и аудитории. В образовательную нагрузку мероприятие не входит. Пары заочников сохраняются как отдельные записи и также пока не учитываются в отчёте фактических часов.</div>
-          <div className="modal-actions">
-            {scheduleEventEditor.instId && <button className="btn danger" onClick={()=>{if(window.confirm("Удалить мероприятие из расписания?"))deleteScheduleEvent(scheduleEventEditor.instId);}}>Удалить</button>}
-            <span className="spacer"/>
-            <button className="btn ghost" onClick={()=>setScheduleEventEditor(null)}>Отмена</button>
-            <button className="btn primary" onClick={saveScheduleEvent}>Сохранить</button>
-          </div>
-        </div>
-      </Modal>}
+      {scheduleEventEditor && <ScheduleEventModal
+        initialDraft={scheduleEventEditor}
+        groups={data.groups || []}
+        teachers={data.teachers || []}
+        rooms={data.rooms || []}
+        totalWeeks={totalWeeksInSchedule || 0}
+        currentWeek={currentWeekGuess || 1}
+        activeDays={activeDayIndices}
+        onSave={saveScheduleEvent}
+        onDelete={deleteScheduleEvent}
+        onClose={() => setScheduleEventEditor(null)}
+      />}
 
       {pending && (() => {
         const pendingCandidates = pendingAnalysisReady ? candidatesForEmptyCell(pending.day, pending.period, pending.groupId, candidateWeekFilter) : [];
@@ -23457,7 +23527,7 @@ th{background:#1E3A5F;color:#ffffff;}
               return <div className="inspect-body inspect-body-detailed">
                 <div className="inspect-title-block event-inspect-title">
                   <div className="inspect-subject">{inst.eventTitle||scheduleEventLabel(inst)}</div>
-                  <div className="inspect-badges"><span className={`inspect-badge event${scheduleEventKind(inst)==="courses"?" course":""}`}>{scheduleEventLabel(inst)}</span>{archivedPast&&<span className="inspect-badge locked">зафиксировано</span>}</div>
+                  <div className="inspect-badges"><span className={`inspect-badge event${scheduleEventStyleSuffix(inst) ? ` ${scheduleEventStyleSuffix(inst)}` : ""}`}>{scheduleEventLabel(inst)}</span>{archivedPast&&<span className="inspect-badge locked">зафиксировано</span>}</div>
                 </div>
                 <div className="inspect-grid">
                   <div><span>Группы</span><b>{eventGroups||"—"}</b></div>
@@ -27773,14 +27843,14 @@ function ReadOnlySchedule({ data, kind, initialViewId = "", initialSpecialtyRout
                               const counterpart = kind === "group" ? r.teacher : r.group;
                               const isRemote = String(r.room || "").toLowerCase().includes("информационно-коммуникационных");
                               return (
-                                <article key={`${day}_${r.period}_${i}`} className={`semester-public-item${isRemote ? " remote-event" : ""}${r.isScheduleEvent ? ` public-schedule-event-item${r.eventKind==="courses"?" public-course-event-item":""}` : ""}`}>
+                                <article key={`${day}_${r.period}_${i}`} className={`semester-public-item${isRemote ? " remote-event" : ""}${r.isScheduleEvent ? ` public-schedule-event-item${r.eventKind==="courses"?" public-course-event-item":r.eventKind==="review"?" public-review-event-item":""}` : ""}`}>
                                   <div className="semester-public-item-time">
                                     <span className="semester-public-period">{r.isScheduleEvent ? "" : (r.period < 0 ? "" : `${Number(r.period) + 1} пара`)}</span>
                                     <b>{time || "—"}</b>
                                     {r.isScheduleEvent && <small className="public-exact-time-label">точное время</small>}
                                   </div>
                                   <div className="semester-public-item-main">
-                                    <div className="semester-public-item-title">{r.title}{r.isScheduleEvent && <span className={`event-badge${r.eventKind==="courses"?" course":""}`}>{r.eventKind==="courses"?"Курсы":"Мероприятие"}</span>}</div>
+                                    <div className="semester-public-item-title">{r.title}{r.isScheduleEvent && <span className={`event-badge${r.eventKind==="courses"?" course":r.eventKind==="review"?" review":""}`}>{scheduleEventLabel({eventKind:r.eventKind})}</span>}</div>
                                     <div className="semester-public-item-meta">
                                       {r.room && <span>{isRemote ? "💻" : "📍"} {r.room}</span>}
                                       {counterpart && <span className={kind === "group" && r.teacherChangedBySubstitution ? "public-teacher-replacement" : ""}>{kind === "group" ? "👤" : "👥"} {counterpart}</span>}
@@ -27933,14 +28003,14 @@ function ReadOnlySchedule({ data, kind, initialViewId = "", initialSpecialtyRout
                             const normalizedBell = String(bellTime || "").replace(/\s+/g, "");
                             const differsFromBell = !!exactTime && (!bellTime || normalizedExact !== normalizedBell);
                             return (
-                              <div key={cell.inst.instId} className={`public-event schedule-event-public${scheduleEventKind(cell.inst)==="courses"?" schedule-course-public":""}${differsFromBell ? " custom-event-time" : ""}`}>
+                              <div key={cell.inst.instId} className={`public-event schedule-event-public${scheduleEventStyleSuffix(cell.inst) ? ` schedule-${scheduleEventStyleSuffix(cell.inst)}-public` : ""}${differsFromBell ? " custom-event-time" : ""}`}>
                                 <div className="public-special-flags">
-                                  <span className={`public-special-flag event${scheduleEventKind(cell.inst)==="courses"?" course":""}`}>{scheduleEventKind(cell.inst)==="courses"?"📚 Курсы":"📅 Мероприятие"}</span>
+                                  <span className={`public-special-flag event${scheduleEventStyleSuffix(cell.inst) ? ` ${scheduleEventStyleSuffix(cell.inst)}` : ""}`}>{`${scheduleEventIcon(cell.inst)} ${scheduleEventLabel(cell.inst)}`}</span>
                                   {differsFromBell && <span className="public-special-flag event-time">🕐 Особое время</span>}
                                 </div>
                                 <div className="ev-row public-event-exact-time"><span className="ev-ico">🕐</span> <b>{exactTime || bellTime || "время уточняется"}</b></div>
-                                <div className="ev-row ev-subject"><span className="ev-ico">{scheduleEventKind(cell.inst)==="courses"?"📚":"📅"}</span> {eventTitle}</div>
-                                {room && <div className="ev-row"><span className="ev-ico">📍</span> ауд. {room}</div>}
+                                <div className="ev-row ev-subject"><span className="ev-ico">{scheduleEventIcon(cell.inst)}</span> {eventTitle}</div>
+                                {room && <div className="ev-row"><span className="ev-ico">📍</span> {scheduleRoomMetaText(cell.inst,cell.a,room)}</div>}
                                 <div className="ev-row"><span className="ev-ico">{kind === "group" ? "👤" : "👥"}</span> {kind === "group" ? eventTeachers : eventGroups}</div>
                                 {kind === "room" && eventTeachers && <div className="ev-row"><span className="ev-ico">👤</span> {eventTeachers}</div>}
                               </div>
@@ -33626,6 +33696,23 @@ input[type="text"], select { width: 100%; }
 .public-schedule-event-item.public-course-event-item{border-color:#E5B392!important;border-left-color:#C96F3A!important;background:#FFF3EA!important}
 .public-schedule-event-item.public-course-event-item .semester-public-item-title,.public-schedule-event-item.public-course-event-item .semester-public-item-time b{color:#7B3D1C!important}
 .public-schedule-event-item.public-course-event-item .event-badge{background:#C96F3A!important}
+/* Distinct teal review cards, including public, semester and inspection views. */
+.lesson-chip.schedule-event-chip.schedule-review-chip{background:#E1F5F1!important;border-left:4px solid #0F766E!important;box-shadow:inset 0 0 0 1px rgba(15,118,110,.14)}
+.lesson-chip.schedule-event-chip.schedule-review-chip .lesson-subject{color:#115E59!important}
+.lesson-chip.schedule-event-chip.schedule-review-chip .lesson-meta{color:#20766E!important}
+.event-badge.review{background:#0F766E!important;color:white!important}
+.inspect-badge.event.review{background:#0F766E!important;border-color:#0B5B54!important;color:#fff!important}
+.schedule-event-public.schedule-review-public{border-color:#0F766E!important;background:#E7F8F4!important;box-shadow:inset 6px 0 0 #0F766E!important}
+.schedule-event-public.schedule-review-public .ev-subject,.schedule-event-public.schedule-review-public .public-event-exact-time{color:#115E59!important}
+.public-special-flag.event.review{background:#0F766E!important;border-color:#0B5B54!important;color:#fff!important}
+.public-schedule-event-item.public-review-event-item{border-color:#77C6B7!important;border-left-color:#0F766E!important;background:#E7F8F4!important}
+.public-schedule-event-item.public-review-event-item .semester-public-item-title,.public-schedule-event-item.public-review-event-item .semester-public-item-time b{color:#115E59!important}
+.public-schedule-event-item.public-review-event-item .event-badge{background:#0F766E!important}
+.event-room-choice{display:grid;grid-template-columns:1fr 1fr;gap:10px;width:100%;align-items:start}
+.event-room-choice .event-room-manual,.event-room-choice .event-room-registered{min-width:0}
+.event-room-choice .event-room-manual input,.event-room-choice .event-room-registered .searchable-select{min-width:0;width:100%;box-sizing:border-box}
+.event-room-field small{display:block;margin-top:5px}
+@media(max-width:720px){.event-room-choice{grid-template-columns:1fr}}
 .event-editor-kind-grid{grid-template-columns:minmax(180px,.45fr) minmax(260px,1.55fr)!important}
 .substitutions-table tbody td.changed-field,.substitutions-table tbody tr:hover td.changed-field{background:#fff0b8!important;box-shadow:inset 4px 0 0 #d79d00;color:#423110;font-weight:700}
 .substitutions-table td.changed-field .computer-hint{font-weight:400;color:#815c18}
