@@ -3096,7 +3096,7 @@ def get_key_meta(key):
 
 
 
-CURRENT_SCHEDULE_CLIENT_BUILD = 1896
+CURRENT_SCHEDULE_CLIENT_BUILD = 1897
 # Short compatibility grace: during an active scheduling session a tab can lag
 # behind several rapid deploys.  Keep the last three editor builds writable;
 # the UI independently detects the newer build and reloads itself.  Very old
@@ -3357,8 +3357,10 @@ def public_room_availability():
         return {str(v) for v in ids if v}
     def add(rids, inst, teacher_id=None, label=None):
         group_ids = _instance_group_ids(inst)
+        teacher_ids = teacher_id if isinstance(teacher_id, (list, tuple, set)) else [teacher_id or inst.get("teacherId")]
+        teacher_label = ", ".join(dict.fromkeys(teachers.get(str(tid), str(tid)) for tid in teacher_ids if tid))
         item = {"group": ", ".join(groups.get(str(g), str(g)) for g in group_ids),
-                "teacher": teachers.get(str(teacher_id or inst.get("teacherId") or ""), ""),
+                "teacher": teacher_label,
                 "subject": label or subjects.get(str(inst.get("subjectId") or ""), "Занятие")}
         for rid in rids:
             if rid in occupied and item not in occupied[rid]:
@@ -3407,9 +3409,27 @@ def public_room_availability():
     for row in project.get("retakes") or []:
         if isinstance(row, dict) and row.get("date") == date_str and int(row.get("period") or 0) == period:
             add({str(row.get("roomId"))}, row, row.get("teacherId"), subjects.get(str(row.get("subjectId")), "Пересдача / перенос"))
+    period_times = cfg.get("periodTimes") or []
+    period_label = str(period_times[period] if 0 <= period < len(period_times) else "")
+    period_clock = re.findall(r"(\d{1,2}:\d{2})", period_label)
+    period_bounds = None
+    if len(period_clock) >= 2:
+        try:
+            period_bounds = tuple(int(x.split(":")[0]) * 60 + int(x.split(":")[1]) for x in period_clock[:2])
+        except (TypeError, ValueError):
+            period_bounds = None
     for row in project.get("interimAssessments") or []:
-        if isinstance(row, dict) and row.get("date") == date_str and int(row.get("period") or 0) == period:
-            add({str(row.get("roomId"))}, row, row.get("teacherId"), "Промежуточная аттестация")
+        if not isinstance(row, dict) or row.get("date") != date_str or not row.get("roomId"):
+            continue
+        start_text = str(row.get("startTime") or "")
+        start_match = re.fullmatch(r"(\d{1,2}):(\d{2})", start_text)
+        if start_match and period_bounds:
+            start_minute = int(start_match.group(1)) * 60 + int(start_match.group(2))
+            occupies_period = period_bounds[0] <= start_minute < period_bounds[1]
+        else:
+            occupies_period = int(row.get("period") or 0) == period
+        if occupies_period:
+            add({str(row.get("roomId"))}, row, row.get("teacherIds") or row.get("teacherId"), "Промежуточная аттестация")
     result = [{"id": str(r.get("id")), "name": r.get("name", ""), "busy": bool(occupied.get(str(r.get("id")))), "lessons": occupied.get(str(r.get("id")), [])}
               for r in rooms if isinstance(r, dict)]
     return jsonify({"date": date_str, "period": period, "rooms": result, "publication": marker})

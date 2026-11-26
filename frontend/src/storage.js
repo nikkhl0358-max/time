@@ -1,6 +1,6 @@
 /** Сохраняет совместное расписание через API, сохраняя конфликты и временные сбои различимыми. */
 import { storageFetch, getEditorDeferred } from "./editorTransport.js";
-export const CLIENT_BUILD_ID = "1896";
+export const CLIENT_BUILD_ID = "1897";
 
 // Замена window.storage (доступной только внутри артефактов Claude) на настоящий
 // backend API. Тот же смысл: get(key) / set(key, value), данные общие для всех.

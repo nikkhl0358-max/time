@@ -675,20 +675,24 @@ function normalizeStoredData(raw) {
     return { ...base, weekPattern: "perWeek", weeklyPairs };
   };
 
-  const migratedExamAssessments = (data.examSchedule || []).map((ex) => ({
-    id: ex.id || uid(),
-    academicYear: ex.academicYear || currentAcademicYearLabel(),
-    groupId: ex.groupId || "",
-    subjectId: ex.subjectId || "",
-    teacherId: (ex.teacherIds || [])[0] || ex.teacherId || "",
-    commissionTeacherIds: (ex.teacherIds || []).slice(1),
-    roomId: ex.roomId || "",
-    date: ex.date || todayISO(),
-    period: Number(ex.period) || 0,
-    kind: ex.kind || "экзамен",
-    note: ex.note || "",
-  }));
-  const interimAssessments = (data.interimAssessments || []).map((a) => ({ commissionTeacherIds: [], ...a }));
+  const migratedExamAssessments = (data.examSchedule || []).map((ex) => {
+    const groupIds = [...new Set([...(Array.isArray(ex.groupIds) ? ex.groupIds : []), ex.groupId].filter(Boolean).map(String))].slice(0, 2);
+    const teacherIds = [...new Set([...(Array.isArray(ex.teacherIds) ? ex.teacherIds : []), ex.teacherId].filter(Boolean).map(String))].slice(0, 2);
+    return {
+      id: ex.id || uid(), academicYear: ex.academicYear || currentAcademicYearLabel(),
+      groupId: groupIds[0] || "", groupIds, subjectId: ex.subjectId || "",
+      teacherId: teacherIds[0] || "", teacherIds,
+      commissionTeacherIds: Array.isArray(ex.commissionTeacherIds) ? ex.commissionTeacherIds : [],
+      roomId: ex.roomId || "", date: ex.date || todayISO(),
+      startTime: ex.startTime || "", period: Number(ex.period) || 0,
+      kind: ex.kind || "экзамен", note: ex.note || "",
+    };
+  });
+  const interimAssessments = (data.interimAssessments || []).map((a) => {
+    const groupIds = [...new Set([...(Array.isArray(a.groupIds) ? a.groupIds : []), a.groupId].filter(Boolean).map(String))].slice(0, 2);
+    const teacherIds = [...new Set([...(Array.isArray(a.teacherIds) ? a.teacherIds : []), a.teacherId].filter(Boolean).map(String))].slice(0, 2);
+    return { commissionTeacherIds: [], ...a, groupIds, teacherIds };
+  });
   for (const ex of migratedExamAssessments) if (!interimAssessments.some((a) => a.id === ex.id)) interimAssessments.push(ex);
   const normalizedScheduleBase = normalizeScheduleInstanceIds(data.schedule);
   const persistedGraphState = (data.graphState && typeof data.graphState === "object") ? data.graphState : {};
@@ -23803,6 +23807,223 @@ function Stat({ label, value, good, warn }) {
     return {detail,review,totals:[...total.values()].sort((a,b)=>a.name.localeCompare(b.name,"ru"))};
   };
 
+function buildActualScheduleExportData(data, reportStart, reportEnd) {
+  if (!reportStart || !reportEnd || reportStart > reportEnd) return { error: "Проверьте даты выгрузки." };
+  const days = datesBetween(reportStart, reportEnd);
+  if (days.length > 190) return { error: "Максимальный период одной выгрузки — 190 дней." };
+  const schedule = data.schedule || {};
+  const instances = schedule.instances || [];
+  const assignment = schedule.assignment || {};
+  const substitutions = data.substitutions || [];
+  const teacherById = new Map((data.teachers || []).map((x) => [String(x.id), String(x.name || x.id)]));
+  const groupById = new Map((data.groups || []).map((x) => [String(x.id), String(x.name || x.id)]));
+  const roomById = new Map((data.rooms || []).map((x) => [String(x.id), String(x.name || x.id)]));
+  const subjectById = new Map((data.subjects || []).map((x) => [String(x.id), String(x.name || x.id)]));
+  const instanceById = new Map(instances.map((x) => [String(x.instId), x]));
+  const inRange = (value) => !!value && String(value) >= reportStart && String(value) <= reportEnd;
+  const actual = [];
+  const changes = [];
+  const cancelled = [];
+  const review = [];
+  const seenActual = new Set();
+  const dateLabel = (value) => value ? formatDateDM(value) : "";
+  const periodTime = (date, groupIds, period) => {
+    const gid = (groupIds || []).find(Boolean);
+    return gid ? periodTimeForGroupDay(data, gid, weekdayOf(date), period, date) : (data.config?.periodTimes || [])[period] || "";
+  };
+  const namesForTeachers = (ids) => [...new Set((ids || []).map(String).filter(Boolean))].map((id) => teacherById.get(id) || id);
+  const pushActual = ({ date, inst, base, cell, sub = null, sourceDate = "", status = "По сетке", forcedHours = null, forcedRoom = null }) => {
+    const effectiveInst = cell?.inst || inst || {};
+    const effectiveAssignment = cell?.a || base || {};
+    const groupIds = streamGroups(effectiveInst).map(String);
+    const groupLabels = publicParticipantGroupLabels(data, effectiveInst);
+    const groups = groupLabels.length ? groupLabels : groupIds.map((id) => groupById.get(id) || id).filter(Boolean);
+    const originalTeachers = instanceTeacherNames(data, inst || effectiveInst).join(", ") || "—";
+    const actualTeacherIds = cell?.subOverride?.teacherId
+      ? [String(cell.subOverride.teacherId)]
+      : instanceTeacherIds(effectiveInst);
+    const actualTeachers = namesForTeachers(actualTeacherIds).join(", ") || originalTeachers;
+    const originalRoom = (inst?.format || effectiveInst.format) === "remote" ? "Дистанционно" : (assignmentRoomLabel(data, base || {}) || "—");
+    const plannedFormat = (inst?.format || effectiveInst.format) === "remote" ? "Дистанционно" : "Очно";
+    const actualFormat = effectiveInst.format === "remote" ? "Дистанционно" : "Очно";
+    const actualRoom = forcedRoom || (effectiveInst.format === "remote" ? "Дистанционно" : (assignmentRoomLabel(data, effectiveAssignment) || "—"));
+    const originalPeriod = base?.period != null ? Number(base.period) + 1 : "—";
+    const actualPeriod = effectiveAssignment?.period != null ? Number(effectiveAssignment.period) + 1 : "—";
+    const plannedTime = base?.period != null ? periodTime(sourceDate || date, groupIds, Number(base.period)) : "";
+    const actualTime = effectiveAssignment?.period != null ? periodTime(date, groupIds, Number(effectiveAssignment.period)) : "";
+    const originalType = lessonLabel(inst || effectiveInst, data);
+    const changeDetails = sub && cell ? publicChangeDetails(cell, data).map((x) => x.label) : [];
+    const note = [sub?.note, ...(changeDetails || [])].filter(Boolean).join(" · ");
+    const actualHours = forcedHours != null ? Number(forcedHours) : ((effectiveInst.halfPair || (effectiveAssignment.half != null && effectiveAssignment.half !== "")) ? 1 : (effectiveInst.isScheduleEvent ? 0 : 2));
+    const teacherIds = actualTeacherIds.length ? actualTeacherIds : instanceTeacherIds(effectiveInst);
+    const subgroup = Number(effectiveInst.subgroup || 0) > 0 ? `п/г ${Number(effectiveInst.subgroup)}` : "";
+    for (const group of (groups.length ? groups : ["—"])) {
+      const groupId = groupIds.find((id) => groupById.get(id) === group) || groupIds[0] || "";
+      const key = [date, effectiveInst.instId || sub?.id || "", group, status, actualPeriod].join("|");
+      if (seenActual.has(key)) continue;
+      seenActual.add(key);
+      actual.push({
+        date, day: DAY_LABELS_FULL[weekdayOf(date)] || "", week: weekNumberOf(data.config?.semesterStart, date) || "",
+        plannedTime, time: actualTime, plannedPeriod: originalPeriod, period: actualPeriod,
+        group, subgroup, subject: originalType.subj || sub?.importSubject || "", lessonType: originalType.type || "",
+        plannedTeacher: originalTeachers, actualTeacher: actualTeachers,
+        plannedRoom: originalRoom, actualRoom, plannedFormat, format: actualFormat, hours: actualHours,
+        status: sub?.type === "moved" ? "Перенос" : status,
+        sourceDate: sourceDate || "", note: note || (sub?.type === "moved" ? `Перенесено с ${dateLabel(sub.date)}` : ""),
+        instId: String(effectiveInst.instId || inst?.instId || ""), groupId, teacherIds,
+      });
+    }
+  };
+
+  for (const date of days) {
+    if (isNoClassDate(data, date)) continue;
+    for (const inst of instances) {
+      const base = assignment[String(inst?.instId || "")];
+      if (!inst?.instId || !base || Number(base.day) !== weekdayOf(date) || !instanceAppliesToDate(data.config, inst, date)) continue;
+      const sub = substitutions.find((x) => String(x.date || "") === String(date) && publicInstMatchesSubstitution(inst, x)) || null;
+      const cell = overlayForCell(inst, base, date, substitutions);
+      if (sub && ["cancel", "cancel_assignment", "pending_move", "moved"].includes(String(sub.type))) {
+        const group = instanceGroupNames(data, inst).join(", ") || groupById.get(String(inst.groupId)) || "—";
+        const subject = lessonLabel(inst, data).subj || "";
+        const originalTeacher = instanceTeacherNames(data, inst).join(", ") || "—";
+        const originalRoom = inst.format === "remote" ? "Дистанционно" : (assignmentRoomLabel(data, base) || "—");
+        const reason = sub.type === "moved" ? `Перенесено на ${dateLabel(sub.targetDate)}${sub.targetPeriod != null ? ` · ${Number(sub.targetPeriod) + 1} пара` : ""}`
+          : sub.type === "cancel_assignment" ? "Отменено, выдано задание" : sub.type === "pending_move" ? "Отменено, перенос не назначен" : "Отменено";
+        cancelled.push([date, DAY_LABELS_FULL[weekdayOf(date)] || "", Number(base.period) + 1, group, subject, originalTeacher, originalRoom, reason, sub.note || "", String(inst.instId)]);
+        const changeName = sub.type === "moved" ? "Перенос" : sub.type === "cancel_assignment" ? "Отмена + задание" : sub.type === "pending_move" ? "Отмена · ожидает переноса" : "Отмена";
+        if (sub.type !== "moved" || !inRange(sub.targetDate)) {
+          changes.push([date, group, subject, changeName, originalTeacher, "—", originalRoom, "—", inst.format === "remote" ? "Дистанционно" : "Очно", "—", Number(base.period) + 1, "—", sub.targetDate || "", sub.note || ""]);
+        }
+        continue;
+      }
+      if (sub?.type === "excursion") {
+        pushActual({ date, inst, base, cell, sub, status: "Экскурсия вместо пары", forcedHours: 0, forcedRoom: "Вне аудитории" });
+        changes.push([date, groupById.get(String(inst.groupId)) || instanceGroupNames(data, inst).join(", "), lessonLabel(inst, data).subj || "", "Экскурсия", instanceTeacherNames(data, inst).join(", "), instanceTeacherNames(data, inst).join(", "), assignmentRoomLabel(data, base) || "—", "Вне аудитории", inst.format === "remote" ? "Дистанционно" : "Очно", "Экскурсия", Number(base.period) + 1, "—", "", sub.note || ""]);
+        continue;
+      }
+      const status = sub ? (sub.type === "join_subgroup" ? "Замена преподавателя / объединение подгрупп" : "Замена / изменение") : (inst.isScheduleEvent ? scheduleEventLabel(inst) : "По сетке");
+      pushActual({ date, inst, base, cell, sub, status });
+      if (sub) {
+        const originalTeacher = instanceTeacherNames(data, inst).join(", ") || "—";
+        const actualTeacher = cell.subOverride?.teacherId ? namesForTeachers([cell.subOverride.teacherId]).join(", ") : originalTeacher;
+        const originalRoom = inst.format === "remote" ? "Дистанционно" : (assignmentRoomLabel(data, base) || "—");
+        const actualRoom = cell.inst?.format === "remote" ? "Дистанционно" : (assignmentRoomLabel(data, cell.a) || "—");
+        const changeName = ({ sub: "Замена / изменение", join_subgroup: "Замена преподавателя · подгруппа", excursion: "Экскурсия", moved: "Перенос", cancel: "Отмена", cancel_assignment: "Отмена + задание", pending_move: "Ожидает переноса" })[sub.type] || "Изменение";
+        changes.push([date, instanceGroupNames(data, inst).join(", ") || "—", lessonLabel(inst, data).subj || "", changeName, originalTeacher, actualTeacher, originalRoom, actualRoom, inst.format === "remote" ? "Дистанционно" : "Очно", cell.inst?.format === "remote" ? "Дистанционно" : "Очно", Number(base.period) + 1, Number(cell.a?.period ?? base.period) + 1, sub.targetDate || "", sub.note || ""]);
+      }
+    }
+  }
+
+  // A moved lesson is counted only at its target date, never at its cancelled source slot.
+  for (const sub of substitutions) {
+    if (sub.type !== "moved" || !inRange(sub.targetDate)) continue;
+    const cell = movedCellForSubstitution(data, sub);
+    if (!cell) {
+      review.push([sub.targetDate, sub.importGroup || "", sub.importSubject || "", "Перенос", "Не удалось связать перенос с исходным занятием"]);
+      continue;
+    }
+    const inst = cell.inst;
+    const base = assignment[String(inst.instId || "")] || {};
+    pushActual({ date: sub.targetDate, inst, base, cell, sub, sourceDate: sub.date, status: "Перенос" });
+    const originalTeacher = instanceTeacherNames(data, inst).join(", ") || "—";
+    const actualTeacher = cell.subOverride?.teacherId ? namesForTeachers([cell.subOverride.teacherId]).join(", ") : originalTeacher;
+    const originalRoom = inst.format === "remote" ? "Дистанционно" : (assignmentRoomLabel(data, base) || "—");
+    const actualRoom = cell.inst?.format === "remote" ? "Дистанционно" : (assignmentRoomLabel(data, cell.a) || "—");
+    changes.push([sub.targetDate, instanceGroupNames(data, inst).join(", ") || "—", lessonLabel(inst, data).subj || "", "Перенос", originalTeacher, actualTeacher, originalRoom, actualRoom,
+      inst.format === "remote" ? "Дистанционно" : "Очно", cell.inst?.format === "remote" ? "Дистанционно" : "Очно",
+      Number(base.period ?? 0) + 1, Number(cell.a?.period ?? base.period ?? 0) + 1, sub.targetDate, sub.note || ""]);
+  }
+
+  for (const sub of substitutions) {
+    if (!["extra", "additional"].includes(String(sub.type)) || !inRange(sub.date)) continue;
+    const hours = Number(sub.actualHours);
+    if (![1, 2].includes(hours)) {
+      review.push([sub.date, sub.importGroup || "", sub.importSubject || "", "Дополнительное занятие", "Не указана корректная длительность: 1 или 2 академических часа"]);
+      continue;
+    }
+    const group = sub.importGroup || groupById.get(String(sub.importGroupId || "")) || "—";
+    const teacherId = String(sub.newTeacherId || sub.importOldTeacherId || "");
+    const teacher = teacherById.get(teacherId) || sub.importNewTeacher || sub.importOldTeacher || "—";
+    actual.push({ date: sub.date, day: DAY_LABELS_FULL[weekdayOf(sub.date)] || "", week: weekNumberOf(data.config?.semesterStart, sub.date) || "",
+      plannedTime: "", time: "", plannedPeriod: "—", period: sub.importNewPeriod || "", group, subgroup: "", subject: sub.importSubject || "", lessonType: "Дополнительное",
+      plannedTeacher: "—", actualTeacher: teacher, plannedRoom: "—", actualRoom: "Не указана", plannedFormat: "—", format: "—", hours,
+      status: "Дополнительное занятие", sourceDate: "", note: sub.note || "", instId: String(sub.instId || sub.id || ""), groupId: String(sub.importGroupId || ""), teacherIds: teacherId ? [teacherId] : [] });
+    changes.push([sub.date, group, sub.importSubject || "", "Дополнительное занятие", "—", teacher, "—", "Не указана", "—", "—", "—", sub.importNewPeriod || "", "", sub.note || ""]);
+  }
+
+  for (const sub of substitutions) {
+    if (!sub.importUnresolved || ["extra", "additional"].includes(String(sub.type))) continue;
+    if (sub.type === "moved" && movedCellForSubstitution(data, sub)) continue;
+    const relevantDate = sub.type === "moved" && sub.targetDate ? sub.targetDate : sub.date;
+    if (!inRange(relevantDate)) continue;
+    review.push([relevantDate, sub.importGroup || "", sub.importSubject || "", sub.type || "Не сопоставлено", "Запись не связана с занятием сетки; в фактические занятия не включена"]);
+  }
+
+  const practices = (data.practices || []).filter((x) => {
+    const start = String(x.dateStart || x.startDate || x.date || "");
+    const end = String(x.dateEnd || x.endDate || start);
+    return start && start <= reportEnd && end >= reportStart;
+  }).map((x) => [
+    x.dateStart || x.startDate || x.date || "", x.dateEnd || x.endDate || x.dateStart || x.startDate || x.date || "",
+    groupById.get(String(x.groupId || "")) || "", x.kind || "", x.name || "",
+    teacherById.get(String(x.teacherId || "")) || "", roomById.get(String(x.roomId || "")) || "", x.note || "",
+  ]);
+  const practiceBookings = (data.practices || []).flatMap((x) => practiceRoomBookings(x)
+    .filter((b) => inRange(b.date)).map((b) => {
+      const period = Number(b.period ?? 0);
+      return [b.date, DAY_LABELS_FULL[weekdayOf(b.date)] || "", groupById.get(String(x.groupId || "")) || "", x.name || x.kind || "Практика",
+        period + 1, periodTimeForGroupDay(data, String(x.groupId || ""), weekdayOf(b.date), period, b.date) || "",
+        roomById.get(String(b.roomId || "")) || "", teacherById.get(String(x.teacherId || "")) || "", x.note || ""];
+    }));
+
+  // Appointments are kept separate from the actual lesson ledger: a past date alone is not proof of delivery.
+  const appointedAssessments = [
+    ...(data.interimAssessments || []).filter((x) => inRange(x.date)).map((x) => {
+      const groupNames = assessmentGroupIds(x).map((id) => groupById.get(id) || id).join(", ");
+      const teacherNames = assessmentTeacherIds(x).map((id) => teacherById.get(id) || id).join(", ");
+      return [x.date, assessmentTimeLabel(x, data.config), groupNames, subjectById.get(String(x.subjectId)) || "", x.kind || "", "Основная аттестация", teacherNames,
+        (x.commissionTeacherIds || []).map((id) => teacherById.get(String(id)) || id).join(", "), roomById.get(String(x.roomId)) || "", x.note || "",
+        x.date <= todayISO() ? "Назначено; факт проведения не подтверждён" : "Запланировано"];
+    }),
+    ...(data.debtLiquidations || []).filter((x) => inRange(x.date)).map((x) => {
+      const teacherIds = [x.teacherId, x.chairTeacherId, ...(x.memberTeacherIds || [])].filter(Boolean).map(String);
+      return [x.date, x.time || "", groupById.get(String(x.groupId)) || "", subjectById.get(String(x.subjectId)) || "", x.controlKind || "", "Ликвидация задолженности",
+        namesForTeachers(teacherIds).join(", "), x.mode === "commission" ? namesForTeachers([x.chairTeacherId, ...(x.memberTeacherIds || [])].filter(Boolean)).join(", ") : "",
+        roomById.get(String(x.roomId)) || "", x.note || "", x.date <= todayISO() ? "Назначено; факт проведения не подтверждён" : "Запланировано"];
+    }),
+    ...(data.retakes || []).filter((x) => inRange(x.date)).map((x) => {
+      const period = Number(x.period ?? 0);
+      const time = periodTimeForGroupDay(data, String(x.groupId || ""), weekdayOf(x.date), period, x.date) || `${period + 1} пара`;
+      return [x.date, time, groupById.get(String(x.groupId)) || "", subjectById.get(String(x.subjectId)) || "", x.kind || "Пересдача", "Пересдача",
+        teacherById.get(String(x.teacherId)) || "", "", roomById.get(String(x.roomId)) || "", x.note || "",
+        x.date <= todayISO() ? "Назначено; факт проведения не подтверждён" : "Запланировано"];
+    }),
+  ];
+
+  actual.sort((a, b) => String(a.date).localeCompare(String(b.date)) || Number(a.period || 0) - Number(b.period || 0) || String(a.group).localeCompare(String(b.group), "ru"));
+  const planned = actual.filter((row) => String(row.date) > todayISO());
+  const completed = actual.filter((row) => String(row.date) <= todayISO());
+  changes.sort((a, b) => String(a[0]).localeCompare(String(b[0])) || String(a[1]).localeCompare(String(b[1]), "ru"));
+  cancelled.sort((a, b) => String(a[0]).localeCompare(String(b[0])) || Number(a[2] || 0) - Number(b[2] || 0));
+  const groupSummary = new Map();
+  const teacherSummary = new Map();
+  for (const row of completed) {
+    const g = String(row.group || "—");
+    const gt = groupSummary.get(g) || { group: g, rows: 0, hours: 0 };
+    gt.rows += 1; gt.hours += Number(row.hours) || 0; groupSummary.set(g, gt);
+    for (const teacherId of row.teacherIds || []) {
+      const name = teacherById.get(String(teacherId)) || String(teacherId);
+      const tt = teacherSummary.get(name) || { teacher: name, rows: 0, hours: 0 };
+      tt.rows += 1; tt.hours += Number(row.hours) || 0; teacherSummary.set(name, tt);
+    }
+  }
+  return {
+    actual: completed, planned, changes, cancelled, review, appointedAssessments, practices, practiceBookings,
+    groupSummary: [...groupSummary.values()].sort((a, b) => a.group.localeCompare(b.group, "ru")),
+    teacherSummary: [...teacherSummary.values()].sort((a, b) => a.teacher.localeCompare(b.teacher, "ru")),
+  };
+}
+
 function ActualHoursPanel({data,set}) {
   const [reportStart,setReportStart]=useState(()=>mondayOf(todayISO()));
   const [reportEnd,setReportEnd]=useState(todayISO());
@@ -23852,9 +24073,60 @@ function ActualHoursPanel({data,set}) {
     append("Требует сверки",[["Дата","Группа","Дисциплина","Тип","Причина"],...(report.review||[])],[16,25,43,22,65]);
     XLSX.writeFile(wb,`fakt_chasy_${reportStart}_${reportEnd}.xlsx`);
   };
+  const downloadFullSchedule = () => {
+    const result = buildActualScheduleExportData(data, reportStart, reportEnd);
+    if (result.error) { setExportMsg(result.error); return; }
+    const wb = XLSX.utils.book_new();
+    const append = (name, headers, rows, widths) => {
+      const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
+      ws["!cols"] = widths.map((wch) => ({ wch }));
+      if (rows.length) ws["!autofilter"] = { ref: XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: rows.length, c: headers.length - 1 } }) };
+      XLSX.utils.book_append_sheet(wb, ws, name);
+    };
+    append("Фактическое расписание",
+      ["Дата", "День", "Неделя", "Время по сетке", "Фактическое время", "Пара по сетке", "Фактическая пара", "Группа", "Подгруппа", "Дисциплина / событие", "Вид занятия", "Преподаватель по сетке", "Фактический преподаватель", "Аудитория по сетке", "Фактическая аудитория", "Формат по сетке", "Фактический формат", "Ак. часы", "Статус", "Исходная дата", "Примечание", "ID занятия"],
+      result.actual.map(r => [r.date, r.day, r.week, r.plannedTime, r.time, r.plannedPeriod, r.period, r.group, r.subgroup, r.subject, r.lessonType, r.plannedTeacher, r.actualTeacher, r.plannedRoom, r.actualRoom, r.plannedFormat, r.format, r.hours, r.status, r.sourceDate, r.note, r.instId]),
+      [14, 15, 10, 22, 22, 14, 14, 27, 12, 42, 24, 38, 38, 22, 22, 18, 18, 12, 28, 15, 42, 24]);
+    append("Запланировано",
+      ["Дата", "День", "Неделя", "Время по сетке", "Фактическое время", "Пара по сетке", "Фактическая пара", "Группа", "Подгруппа", "Дисциплина / событие", "Вид занятия", "Преподаватель по сетке", "Фактический преподаватель", "Аудитория по сетке", "Фактическая аудитория", "Формат по сетке", "Фактический формат", "Ак. часы", "Статус", "Исходная дата", "Примечание", "ID занятия"],
+      result.planned.map(r => [r.date, r.day, r.week, r.plannedTime, r.time, r.plannedPeriod, r.period, r.group, r.subgroup, r.subject, r.lessonType, r.plannedTeacher, r.actualTeacher, r.plannedRoom, r.actualRoom, r.plannedFormat, r.format, r.hours, "Запланировано", r.sourceDate, r.note, r.instId]),
+      [14, 15, 10, 22, 22, 14, 14, 27, 12, 42, 24, 38, 38, 22, 22, 18, 18, 12, 28, 15, 42, 24]);
+    append("Изменения и замены",
+      ["Дата", "Группа", "Дисциплина", "Изменение", "Преподаватель · было", "Преподаватель · стало", "Аудитория · была", "Аудитория · стала", "Формат · был", "Формат · стал", "Пара · была", "Пара · стала", "Дата переноса", "Примечание"],
+      result.changes, [14, 28, 42, 30, 38, 38, 22, 22, 18, 18, 13, 13, 15, 42]);
+    append("Отменено",
+      ["Дата", "День", "Пара", "Группа", "Дисциплина", "Преподаватель", "Аудитория", "Статус", "Примечание", "ID занятия"],
+      result.cancelled, [14, 15, 9, 28, 42, 38, 22, 30, 42, 24]);
+    append("Требует сверки",
+      ["Дата", "Группа", "Дисциплина", "Тип", "Причина"], result.review, [14, 28, 42, 24, 75]);
+    append("Аттестация и пересдачи",
+      ["Дата", "Начало", "Группы", "Дисциплина", "Форма", "Тип события", "Преподаватели", "Комиссия", "Аудитория", "Примечание", "Статус"],
+      result.appointedAssessments, [14, 18, 32, 42, 22, 28, 42, 42, 20, 42, 42]);
+    append("Практики",
+      ["Начало периода", "Окончание периода", "Группа", "Вид практики", "Название", "Руководитель", "Аудитория", "Примечание"],
+      result.practices, [16, 16, 28, 22, 42, 38, 20, 42]);
+    append("Аудитории практик",
+      ["Дата", "День", "Группа", "Практика", "Пара", "Время", "Аудитория", "Руководитель", "Примечание"],
+      result.practiceBookings, [14, 15, 28, 42, 10, 22, 20, 38, 42]);
+    append("Итоги по группам", ["Группа", "Записей", "Ак. часов"], result.groupSummary.map(r => [r.group, r.rows, r.hours]), [34, 14, 16]);
+    append("Итоги по преподавателям", ["Фактический преподаватель", "Записей", "Ак. часов"], result.teacherSummary.map(r => [r.teacher, r.rows, r.hours]), [44, 14, 16]);
+    append("Пояснения", ["Раздел", "Что включено"], [
+      ["Фактическое расписание", "Занятия до текущей даты после применения датированных замен и переносов. Для потоков формируется отдельная строка на каждую группу."],
+      ["Запланировано", "Занятия после текущей даты вынесены отдельно и не включены в фактические часы."],
+      ["Замены", "В таблице отдельно показаны преподаватель, аудитория и номер пары до и после изменения."],
+      ["Переносы", "Исходная дата исключена из фактических занятий; перенесённая пара включена на целевую дату."],
+      ["Отмены", "Отменённые занятия не включены в фактические строки и вынесены на отдельный лист."],
+      ["Дополнительные", "Ручные дополнительные занятия включены при наличии корректной длительности 1 или 2 академических часа."],
+      ["Требует сверки", "Импортированные изменения без надёжной привязки к занятию не включены в фактические часы."],
+      ["Аттестация", "Назначения экзаменов вынесены отдельно. Прошедшая дата сама по себе не подтверждает, что экзамен фактически состоялся."],
+      ["Ограничение", "Выгрузка реконструирует фактическое расписание по сетке и реестру замен; она не заменяет журнал проведения занятий или ведомость посещаемости."],
+    ], [28, 120]);
+    XLSX.writeFile(wb, `fakticheskoe_raspisanie_${reportStart}_${reportEnd}.xlsx`, { cellStyles: true });
+    setExportMsg(`Выгружено: ${result.actual.length} фактических строк и ${result.planned.length} запланированных по всем группам. Отменено: ${result.cancelled.length}; изменений: ${result.changes.length}; требуют сверки: ${result.review.length}. Аттестация и пересдачи вынесены отдельно.`);
+  };
   return <div className="section actual-hours-section">
     <header className="section-head"><div><h1>Фактически проведённые часы</h1><p>Сетка, замены, переносы и дополнительные занятия. Отменённые пары исключены. Не связанные с сеткой записи требуют сверки.</p></div></header>
-    <div className="actual-hours-controls"><label>С <input type="date" value={reportStart} onChange={e=>setReportStart(e.target.value)}/></label><label>По <input type="date" value={reportEnd} onChange={e=>setReportEnd(e.target.value)}/></label><label>Преподаватель<select value={teacherFilter} onChange={e=>setTeacherFilter(e.target.value)}><option value="">Все преподаватели</option>{(data.teachers||[]).slice().sort((a,b)=>a.name.localeCompare(b.name,"ru")).map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label><button className="btn primary" onClick={download}><Download size={14}/> Excel</button></div>
+    <div className="actual-hours-controls"><label>С <input type="date" value={reportStart} onChange={e=>setReportStart(e.target.value)}/></label><label>По <input type="date" value={reportEnd} onChange={e=>setReportEnd(e.target.value)}/></label><label>Преподаватель<select value={teacherFilter} onChange={e=>setTeacherFilter(e.target.value)}><option value="">Все преподаватели</option>{(data.teachers||[]).slice().sort((a,b)=>a.name.localeCompare(b.name,"ru")).map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label><button className="btn ghost" onClick={download}><Download size={14}/> Excel · часы</button><button className="btn primary" onClick={downloadFullSchedule}><Download size={14}/> Excel · всё расписание</button></div>
     {exportMsg&&<div className="notice">{exportMsg}</div>}
     {report.error?<div className="notice">{report.error}</div>:<>
       <div className="actual-hours-stats"><div><b>{filteredTotals.length}</b><span>Преподавателей</span></div><div><b>{filteredDetail.reduce((v,r)=>v+r.hours,0)}</b><span>Академических часов</span></div><div><b>{filteredDetail.length}</b><span>Проведённых пар по группам</span></div><div><b>{(report.review||[]).length}</b><span>Требуют сверки</span></div></div>
@@ -25205,8 +25477,21 @@ function findDateConflicts(data, { date, period, groupId, teacherId, roomId, exc
     }
   }
   for (const a2 of (data.interimAssessments || [])) {
-    if (a2.date !== date || (period != null && a2.period !== period)) continue;
-    if ((groupId && a2.groupId === groupId) || (teacherId && (a2.teacherId === teacherId || (a2.commissionTeacherIds || []).includes(teacherId))) || (roomId && a2.roomId === roomId)) {
+    if (a2.date !== date) continue;
+    if (period != null) {
+      const periodLabel = groupId
+        ? periodTimeForGroupDay(data, groupId, weekdayOf(date), period, date)
+        : (data.config?.periodTimes || [])[period];
+      const periodRange = parsePeriodClockRange(periodLabel || "");
+      const examStart = assessmentStartMinutes(a2, data.config);
+      const overlapsPeriod = periodRange && examStart != null
+        ? examStart >= periodRange.start && examStart < periodRange.end
+        : Number(a2.period) === Number(period);
+      if (!overlapsPeriod) continue;
+    }
+    const examGroups = assessmentGroupIds(a2);
+    const examTeachers = [...assessmentTeacherIds(a2), ...(a2.commissionTeacherIds || []).map(String)];
+    if ((groupId && examGroups.includes(String(groupId))) || (teacherId && examTeachers.includes(String(teacherId))) || (roomId && String(a2.roomId || "") === String(roomId))) {
       warnings.push(`пересекается с аттестацией — ${byId(data.subjects, a2.subjectId)?.name || ""}`);
     }
   }
@@ -26011,6 +26296,20 @@ function assessmentTimeLabel(entry, config) {
   if (entry.startTime) return entry.startTime;
   return entry.period != null ? (config?.periodTimes?.[Number(entry.period)] || `${Number(entry.period) + 1} пара`) : "—";
 }
+function assessmentGroupIds(entry) {
+  return [...new Set([...(Array.isArray(entry?.groupIds) ? entry.groupIds : []), entry?.groupId].filter(Boolean).map(String))];
+}
+function assessmentTeacherIds(entry) {
+  return [...new Set([...(Array.isArray(entry?.teacherIds) ? entry.teacherIds : []), entry?.teacherId].filter(Boolean).map(String))];
+}
+function assessmentStartMinutes(entry, config) {
+  const direct = assessmentMinutes(entry?.startTime);
+  if (direct != null) return direct;
+  const interval = assessmentInterval(entry, config);
+  if (interval[0] != null) return interval[0];
+  const range = parsePeriodClockRange(config?.periodTimes?.[Number(entry?.period)] || "");
+  return range?.start ?? null;
+}
 function assessmentIntervalsOverlap(first, second) {
   return first[0] != null && first[1] != null && second[0] != null && second[1] != null && first[0] < second[1] && second[0] < first[1];
 }
@@ -26071,10 +26370,16 @@ function AttestationPanel({ data, set, onPublish }) {
   const [subtab, setSubtab] = useState("main");
   const [formOpen, setFormOpen] = useState(false);
   const [commissionOpen, setCommissionOpen] = useState(false);
+  const examFormPanelRef = useRef(null);
+  useEffect(() => { if (formOpen) examFormPanelRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" }); }, [formOpen]);
+  const [mainView, setMainView] = useState("grid");
+  const [calendarMode, setCalendarMode] = useState("all");
+  const [calendarEntityId, setCalendarEntityId] = useState("");
+  const [calendarMonday, setCalendarMonday] = useState(() => mondayOf(todayISO()));
   const attestationTypes = (data.attestationTypes && data.attestationTypes.length ? data.attestationTypes : ["зачёт", "экзамен", "курсовая работа", "дифф. зачёт"]);
   const [newAttestationType, setNewAttestationType] = useState("");
   const initialKind = attestationTypes.includes("экзамен") ? "экзамен" : (attestationTypes[0] || "экзамен");
-  const [form, setForm] = useState({ groupId: "", subjectId: "", teacherId: "", commissionTeacherIds: [], roomId: "", date: todayISO(), startTime: "09:00", kind: initialKind, note: "" });
+  const [form, setForm] = useState({ groupIds: ["", ""], subjectId: "", teacherIds: ["", ""], commissionTeacherIds: [], roomId: "", date: todayISO(), startTime: "09:00", kind: initialKind, note: "" });
 
   const [debtSession, setDebtSession] = useState("winter");
   const [debtFormOpen, setDebtFormOpen] = useState(false);
@@ -26101,49 +26406,70 @@ function AttestationPanel({ data, set, onPublish }) {
     .filter((a) => a.academicYear === year)
     .sort((a, b) => String(a.date || "").localeCompare(String(b.date || "")) || assessmentTimeLabel(a, data.config).localeCompare(assessmentTimeLabel(b, data.config)));
 
+  const selectedGroupIds = [...new Set((form.groupIds || []).filter(Boolean).map(String))].slice(0, 2);
+  const selectedTeacherIds = [...new Set((form.teacherIds || []).filter(Boolean).map(String))].slice(0, 2);
   const validTime = assessmentMinutes(form.startTime) != null && assessmentMinutes(form.startTime) < 1440;
   const formConflicts = (() => {
-    if (!form.groupId || !form.date || !validTime) return [];
+    if (!selectedGroupIds.length || !form.date || !validTime) return [];
     const start = assessmentMinutes(form.startTime);
-    // Время окончания неизвестно: проверяем только момент начала, не выдумывая длительность.
-    const occupiedPeriods = (data.config.periodTimes || []).flatMap((label, period) => {
-      const match = String(label).match(/(\d{1,2}:\d{2})\s*[–—-]\s*(\d{1,2}:\d{2})/);
-      return match && start >= assessmentMinutes(match[1]) && start < assessmentMinutes(match[2]) ? [period] : [];
+    const participantIds = [...new Set([...selectedTeacherIds, ...(form.commissionTeacherIds || []).map(String)].filter(Boolean))];
+    const occupiedPeriodSet = new Set();
+    const collectPeriods = (labels) => (labels || []).forEach((label, period) => {
+      const range = parsePeriodClockRange(label);
+      if (range && start >= range.start && start < range.end) occupiedPeriodSet.add(period);
     });
-    const participantIds = [form.teacherId, ...(form.commissionTeacherIds || [])].filter(Boolean);
-    const warnings = occupiedPeriods.flatMap((period) => {
-      const base = findDateConflicts(data, { date: form.date, period, groupId: form.groupId, teacherId: form.teacherId, roomId: form.roomId });
-      const members = (form.commissionTeacherIds || []).flatMap((teacherId) =>
-        findDateConflicts(data, { date: form.date, period, teacherId })
-          .map((x) => `${byId(teachers, teacherId)?.name || "Член комиссии"}: ${x}`));
-      return [...base, ...members];
-    });
+    collectPeriods(data.config.periodTimes || []);
+    for (const groupId of selectedGroupIds) collectPeriods(groupPeriodTimesForDay(data, groupId, weekdayOf(form.date), form.date));
+    const warnings = [];
+    for (const period of occupiedPeriodSet) {
+      for (const groupId of selectedGroupIds) {
+        warnings.push(...findDateConflicts(data, { date: form.date, period, groupId, roomId: form.roomId }));
+      }
+      for (const teacherId of participantIds) {
+        warnings.push(...findDateConflicts(data, { date: form.date, period, teacherId }));
+      }
+    }
     for (const previous of (data.interimAssessments || [])) {
-      if (previous.date !== form.date) continue;
-      // Для новых записей сравниваем равенство начала; для старых интервалов — попадание в интервал.
-      const oldInterval = assessmentInterval(previous, data.config);
-      const sameStart = oldInterval[0] === start;
-      const withinOldInterval = !!previous.endTime && oldInterval[0] != null && oldInterval[1] != null && start >= oldInterval[0] && start < oldInterval[1];
+      if (String(previous.date || "") !== String(form.date || "")) continue;
+      const previousStart = assessmentStartMinutes(previous, data.config);
+      const previousInterval = assessmentInterval(previous, data.config);
+      const sameStart = previousStart != null && previousStart === start;
+      const withinOldInterval = previous.endTime && previousInterval[0] != null && previousInterval[1] != null && start >= previousInterval[0] && start < previousInterval[1];
       if (!sameStart && !withinOldInterval) continue;
-      if (previous.groupId === form.groupId || (form.roomId && previous.roomId === form.roomId) ||
-          participantIds.some((id) => [previous.teacherId, ...(previous.commissionTeacherIds || [])].includes(id))) {
-        warnings.push(`совпадает время начала аттестации — ${byId(subjects, previous.subjectId)?.name || "другая дисциплина"}`);
+      const previousGroups = assessmentGroupIds(previous);
+      const previousParticipants = [...assessmentTeacherIds(previous), ...(previous.commissionTeacherIds || []).map(String)];
+      const groupOverlap = selectedGroupIds.some((id) => previousGroups.includes(id));
+      const teacherOverlap = participantIds.some((id) => previousParticipants.includes(id));
+      if (groupOverlap || teacherOverlap || (form.roomId && String(previous.roomId || "") === String(form.roomId))) {
+        warnings.push(`совпадает время аттестации — ${byId(subjects, previous.subjectId)?.name || "другая дисциплина"}`);
       }
     }
     return [...new Set(warnings)];
   })();
 
+  const setParticipantAt = (field, index, value) => setForm((f) => {
+    const next = [...(f[field] || [])];
+    while (next.length < 2) next.push("");
+    next[index] = value;
+    if (value && next[1 - index] === value) next[1 - index] = "";
+    return { ...f, [field]: next.slice(0, 2) };
+  });
   const addEntry = () => {
-    if (!form.groupId || !form.subjectId || !form.teacherId || !form.date || !validTime || formConflicts.length) return;
-    const entry = { id: uid(), academicYear: year, ...form, commissionTeacherIds: (form.commissionTeacherIds || []).filter((id) => id !== form.teacherId) };
+    if (!selectedGroupIds.length || !form.subjectId || !selectedTeacherIds.length || !form.date || !validTime || formConflicts.length) return;
+    const entry = {
+      id: uid(), academicYear: year, ...form,
+      groupId: selectedGroupIds[0], groupIds: selectedGroupIds,
+      teacherId: selectedTeacherIds[0], teacherIds: selectedTeacherIds,
+      commissionTeacherIds: [...new Set((form.commissionTeacherIds || []).filter(Boolean).map(String))],
+    };
     set("interimAssessments")([...(data.interimAssessments || []), entry]);
-    setForm((f) => ({ groupId: "", subjectId: "", teacherId: "", commissionTeacherIds: [], roomId: "", date: f.date, startTime: f.startTime, kind: f.kind, note: "" }));
+    setForm((f) => ({ groupIds: ["", ""], subjectId: "", teacherIds: ["", ""], commissionTeacherIds: [], roomId: "", date: f.date, startTime: f.startTime, kind: f.kind, note: "" }));
     setCommissionOpen(false);
     setFormOpen(false);
   };
   const remove = (id) => set("interimAssessments")((data.interimAssessments || []).filter((a) => a.id !== id));
   const toggleCommission = (teacherId) => {
-    if (teacherId === form.teacherId) return;
+    if (selectedTeacherIds.includes(String(teacherId))) return;
     setForm((f) => ({
       ...f,
       commissionTeacherIds: (f.commissionTeacherIds || []).includes(teacherId)
@@ -26152,6 +26478,32 @@ function AttestationPanel({ data, set, onPublish }) {
     }));
   };
   const commissionNames = (form.commissionTeacherIds || []).map((id) => byId(teachers, id)?.name).filter(Boolean);
+  const gridDates = Array.from({ length: 7 }, (_, i) => addDays(calendarMonday, i));
+  const calendarRows = rows.filter((r) => {
+    if (String(r.date || "") < gridDates[0] || String(r.date || "") > gridDates[6]) return false;
+    if (calendarMode !== "all" && !calendarEntityId) return false;
+    if (calendarMode === "group" && calendarEntityId && !assessmentGroupIds(r).includes(String(calendarEntityId))) return false;
+    if (calendarMode === "teacher" && calendarEntityId && ![...assessmentTeacherIds(r), ...(r.commissionTeacherIds || []).map(String)].includes(String(calendarEntityId))) return false;
+    return true;
+  });
+  const calendarStartMinutes = 7 * 60;
+  const calendarSlots = Array.from({ length: 31 }, (_, i) => calendarStartMinutes + i * 30);
+  const calendarSlotLabel = (minutes) => `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+  const calendarCells = new Map();
+  const calendarOutside = [];
+  for (const row of calendarRows) {
+    const start = assessmentStartMinutes(row, data.config);
+    const slot = start == null ? -1 : Math.floor((start - calendarStartMinutes) / 30);
+    if (slot < 0 || slot >= calendarSlots.length) { calendarOutside.push(row); continue; }
+    const key = `${row.date}|${slot}`;
+    if (!calendarCells.has(key)) calendarCells.set(key, []);
+    calendarCells.get(key).push(row);
+  }
+  const openExamSlot = (date, startTime) => {
+    setForm({ groupIds: [calendarMode === "group" && calendarEntityId ? String(calendarEntityId) : "", ""], subjectId: "", teacherIds: [calendarMode === "teacher" && calendarEntityId ? String(calendarEntityId) : "", ""], commissionTeacherIds: [], roomId: "", date, startTime, kind: initialKind, note: "" });
+    setCommissionOpen(false);
+    setFormOpen(true);
+  };
 
   const debtRows = (data.debtLiquidations || [])
     .filter((r) => r.academicYear === year && (r.session || "winter") === debtSession)
@@ -26235,43 +26587,71 @@ function AttestationPanel({ data, set, onPublish }) {
 
       {subtab === "weeks" && <ExamWeeksPanel data={data} set={set} />}
       {subtab === "main" && <>
-        <div className="schedule-toolbar" style={{justifyContent:"space-between"}}>
-          <span className="muted">Экзамены в таблице · время начала свободное, без привязки к парам</span>
+        <div className="schedule-toolbar attestation-main-toolbar" style={{justifyContent:"space-between"}}>
+          <div className="attestation-view-switch">
+            <button className={mainView === "grid" ? "btn primary sm" : "btn ghost sm"} onClick={() => setMainView("grid")}>Сетка · неделя</button>
+            <button className={mainView === "table" ? "btn primary sm" : "btn ghost sm"} onClick={() => setMainView("table")}>Таблица</button>
+          </div>
           <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
-            <button className="btn primary sm" onClick={() => setFormOpen((v) => !v)}><Plus size={14} /> {formOpen ? "Скрыть строку" : "Добавить аттестацию"}</button>
+            <button className="btn primary sm" onClick={() => setFormOpen((v) => !v)}><Plus size={14} /> {formOpen ? "Скрыть форму" : "Добавить экзамен"}</button>
             <button className="btn primary sm" disabled={mainPublishing || !onPublish} onClick={publishMain}>{mainPublishing ? "Публикую…" : "📢 Опубликовать"}</button>
           </div>
         </div>
         {mainPublishMessage && <div className="notice" style={{marginBottom:10}}>{mainPublishMessage}</div>}
-        {formOpen && <div className="quick-add-row" style={{marginBottom:10}}>
-          <input value={newAttestationType} onChange={(e)=>setNewAttestationType(e.target.value)} placeholder="Новый вид аттестации…" />
-          <button className="btn ghost sm" onClick={addAttestationType} disabled={!newAttestationType.trim()}><Plus size={13}/> Добавить вид</button>
-        </div>}
-        <div className="table-wrap attestation-editor-table"><table>
-          <thead><tr><th>Дата</th><th>Начало</th><th>Группа</th><th>Дисциплина</th><th>Форма</th><th>Преподаватель</th><th>Комиссия</th><th>Ауд.</th><th>Примечание</th><th className="col-actions" /></tr></thead>
-          <tbody>
-            {formOpen && <tr className="attestation-add-row">
-              <td><input aria-label="Дата экзамена" type="date" value={form.date} onChange={(e)=>setForm((f)=>({...f,date:e.target.value}))} /></td>
-              <td><input aria-label="Время начала" type="time" step="60" value={form.startTime} onChange={(e)=>setForm((f)=>({...f,startTime:e.target.value}))} /></td>
-              <td><SearchableSelect value={form.groupId} onChange={(v)=>setForm((f)=>({...f,groupId:v}))} options={groups.map((g)=>({value:g.id,label:g.name}))} placeholder="Группа…" /></td>
-              <td><SearchableSelect value={form.subjectId} onChange={(v)=>setForm((f)=>({...f,subjectId:v}))} options={subjects.map((x)=>({value:x.id,label:x.name}))} placeholder="Дисциплина…" /></td>
-              <td><select aria-label="Форма аттестации" value={form.kind} onChange={(e)=>setForm((f)=>({...f,kind:e.target.value}))}>{attestationTypes.map((kind)=><option key={kind} value={kind}>{kind}</option>)}</select></td>
-              <td><SearchableSelect value={form.teacherId} onChange={(v)=>setForm((f)=>({...f,teacherId:v,commissionTeacherIds:(f.commissionTeacherIds||[]).filter((id)=>id!==v)}))} options={teachers.map((t)=>({value:t.id,label:t.name}))} placeholder="Преподаватель…" /></td>
-              <td><button className="btn ghost sm" type="button" onClick={()=>setCommissionOpen((v)=>!v)}><Users size={14}/> {commissionNames.length ? `Выбрано: ${commissionNames.length}` : "Выбрать"}</button></td>
-              <td><SearchableSelect value={form.roomId} onChange={(v)=>setForm((f)=>({...f,roomId:v}))} options={rooms.map((r)=>({value:r.id,label:r.name}))} placeholder="Аудитория…" /></td>
-              <td><input aria-label="Примечание" value={form.note} onChange={(e)=>setForm((f)=>({...f,note:e.target.value}))} placeholder="Примечание…" /></td>
-              <td className="col-actions"><button className="btn primary sm" onClick={addEntry} disabled={!form.groupId || !form.subjectId || !form.teacherId || !form.date || !validTime || formConflicts.length > 0}>Сохранить</button></td>
-            </tr>}
-            {rows.map((r)=><tr key={r.id}><td>{formatRuDateFull(r.date)}</td><td><b>{assessmentTimeLabel(r,data.config)}</b></td><td>{byId(groups,r.groupId)?.name||""}</td><td>{byId(subjects,r.subjectId)?.name||""}</td><td>{r.kind}</td><td>{byId(teachers,r.teacherId)?.name||""}</td><td>{(r.commissionTeacherIds||[]).map((id)=>byId(teachers,id)?.name).filter(Boolean).join(", ")||"—"}</td><td>{byId(rooms,r.roomId)?.name||"—"}</td><td>{r.note}</td><td className="col-actions"><button className="icon-btn danger" onClick={()=>remove(r.id)} title="Удалить"><Trash2 size={15}/></button></td></tr>)}
-            {rows.length===0 && !formOpen && <tr><td colSpan={10} className="empty-row">На {year} уч. год записей пока нет</td></tr>}
-          </tbody>
-        </table></div>
-        {formOpen && <>
-          {commissionOpen && <div className="bulk-panel" style={{marginTop:10}}><div className="config-label">Члены комиссии</div><div className="week-parity-grid">{teachers.filter((t)=>t.id!==form.teacherId).map((t)=>{const selected=(form.commissionTeacherIds||[]).includes(t.id);return <button key={t.id} type="button" className={`week-chip ${selected?"selected odd":""}`} style={{width:"auto",padding:"0 10px"}} onClick={()=>toggleCommission(t.id)}>{t.name}</button>;})}</div></div>}
+
+        {formOpen && <div ref={examFormPanelRef} className="bulk-panel attestation-form-panel">
+          <div className="attestation-form-head"><h3>Новое назначение аттестации</h3><div className="quick-add-row">
+            <input value={newAttestationType} onChange={(e)=>setNewAttestationType(e.target.value)} placeholder="Новый вид аттестации…" />
+            <button className="btn ghost sm" onClick={addAttestationType} disabled={!newAttestationType.trim()}><Plus size={13}/> Добавить вид</button>
+          </div></div>
+          <div className="retake-form-grid attestation-form-grid">
+            <label>Дата<input aria-label="Дата экзамена" type="date" value={form.date} onChange={(e)=>setForm((f)=>({...f,date:e.target.value}))} /></label>
+            <label>Начало<input aria-label="Время начала" type="time" step="60" value={form.startTime} onChange={(e)=>setForm((f)=>({...f,startTime:e.target.value}))} /></label>
+            <label>Группа 1<SearchableSelect value={form.groupIds?.[0] || ""} onChange={(v)=>setParticipantAt("groupIds",0,v)} options={groups.map((g)=>({value:g.id,label:g.name}))} placeholder="Группа…" /></label>
+            <label>Группа 2<SearchableSelect value={form.groupIds?.[1] || ""} onChange={(v)=>setParticipantAt("groupIds",1,v)} options={groups.map((g)=>({value:g.id,label:g.name}))} placeholder="Дополнительная группа (необязательно)" /></label>
+            <label>Дисциплина<SearchableSelect value={form.subjectId} onChange={(v)=>setForm((f)=>({...f,subjectId:v}))} options={subjects.map((x)=>({value:x.id,label:x.name}))} placeholder="Дисциплина…" /></label>
+            <label>Форма<select aria-label="Форма аттестации" value={form.kind} onChange={(e)=>setForm((f)=>({...f,kind:e.target.value}))}>{attestationTypes.map((kind)=><option key={kind} value={kind}>{kind}</option>)}</select></label>
+            <label>Преподаватель 1<SearchableSelect value={form.teacherIds?.[0] || ""} onChange={(v)=>setParticipantAt("teacherIds",0,v)} options={teachers.map((t)=>({value:t.id,label:t.name}))} placeholder="Преподаватель…" /></label>
+            <label>Преподаватель 2<SearchableSelect value={form.teacherIds?.[1] || ""} onChange={(v)=>setParticipantAt("teacherIds",1,v)} options={teachers.map((t)=>({value:t.id,label:t.name}))} placeholder="Второй преподаватель (необязательно)" /></label>
+            <label>Аудитория<SearchableSelect value={form.roomId} onChange={(v)=>setForm((f)=>({...f,roomId:v}))} options={rooms.map((r)=>({value:r.id,label:r.name}))} placeholder="Аудитория…" /></label>
+            <label>Примечание<input aria-label="Примечание" value={form.note} onChange={(e)=>setForm((f)=>({...f,note:e.target.value}))} placeholder="Необязательно" /></label>
+          </div>
+          <div className="attestation-commission-line"><button className="btn ghost sm" type="button" onClick={()=>setCommissionOpen((v)=>!v)}><Users size={14}/> Комиссия отдельно {commissionNames.length ? `· выбрано ${commissionNames.length}` : "· не выбрана"}</button><small className="muted">Ведущие преподаватели не считаются членами комиссии автоматически.</small></div>
+          {commissionOpen && <div className="bulk-panel attestation-commission-panel"><div className="config-label">Члены комиссии</div><div className="week-parity-grid">{teachers.filter((t)=>!selectedTeacherIds.includes(String(t.id))).map((t)=>{const selected=(form.commissionTeacherIds||[]).includes(t.id);return <button key={t.id} type="button" className={`week-chip ${selected?"selected odd":""}`} style={{width:"auto",padding:"0 10px"}} onClick={()=>toggleCommission(t.id)}>{t.name}</button>;})}</div></div>}
           {!validTime && <p className="stream-confirm-text">⚠️ Укажите время начала экзамена.</p>}
           {formConflicts.length>0 && <div className="notice" style={{marginTop:8}}>{formConflicts.map((c,i)=><div key={i}>⚠️ {c}</div>)}</div>}
-          <small className="muted">Пересечения проверяются на момент начала экзамена. Без времени окончания нельзя определить всю продолжительность занятости.</small>
-        </>}
+          <div className="attestation-form-actions"><small className="muted">Время начала задаётся свободно, не привязано к номерам пар. Продолжительность не задаётся.</small><div><button className="btn ghost sm" onClick={()=>{setFormOpen(false);setCommissionOpen(false);}}>Отмена</button> <button className="btn primary sm" onClick={addEntry} disabled={!selectedGroupIds.length || !form.subjectId || !selectedTeacherIds.length || !form.date || !validTime || formConflicts.length > 0}>Сохранить экзамен</button></div></div>
+        </div>}
+
+        {mainView === "grid" ? <>
+          <div className="schedule-toolbar attestation-calendar-toolbar">
+            <select value={calendarMode} onChange={(e)=>{setCalendarMode(e.target.value);setCalendarEntityId("");}} aria-label="Режим календаря">
+              <option value="all">Все группы</option><option value="group">По группе</option><option value="teacher">По преподавателю</option>
+            </select>
+            {calendarMode === "group" && <SearchableSelect value={calendarEntityId} onChange={setCalendarEntityId} options={groups.map((g)=>({value:g.id,label:g.name}))} placeholder="Выберите группу…" />}
+            {calendarMode === "teacher" && <SearchableSelect value={calendarEntityId} onChange={setCalendarEntityId} options={teachers.map((t)=>({value:t.id,label:t.name}))} placeholder="Выберите преподавателя…" />}
+            <div className="attestation-week-nav"><button className="btn ghost sm" onClick={()=>setCalendarMonday((v)=>addDays(v,-7))} aria-label="Предыдущая неделя">←</button><input type="date" value={calendarMonday} onChange={(e)=>{if(e.target.value)setCalendarMonday(mondayOf(e.target.value));}} aria-label="Неделя календаря"/><button className="btn ghost sm" onClick={()=>setCalendarMonday(mondayOf(todayISO()))}>Сегодня</button><button className="btn ghost sm" onClick={()=>setCalendarMonday((v)=>addDays(v,7))} aria-label="Следующая неделя">→</button></div>
+          </div>
+          {calendarMode !== "all" && !calendarEntityId && <div className="notice">Выберите {calendarMode === "group" ? "группу" : "преподавателя"}, чтобы отфильтровать календарь.</div>}
+          <div className="attestation-calendar-scroll"><table className="attestation-calendar-table"><thead><tr><th className="att-time-col">Начало</th>{gridDates.map((date)=> <th key={date}><b>{DAY_LABELS_FULL[weekdayOf(date)]}</b><small>{formatDateDM(date)}</small></th>)}</tr></thead><tbody>
+            {calendarSlots.map((minutes,slot)=> <tr key={minutes}><th className="att-time-col">{calendarSlotLabel(minutes)}</th>{gridDates.map((date)=>{
+              const cellRows=calendarCells.get(`${date}|${slot}`)||[];
+              return <td key={date} className="attestation-calendar-cell">{cellRows.map((r)=>{
+                const groupLabel=assessmentGroupIds(r).map((id)=>byId(groups,id)?.name).filter(Boolean).join(", ")||"Группа не указана";
+                const teacherLabel=assessmentTeacherIds(r).map((id)=>byId(teachers,id)?.name).filter(Boolean).join(", ")||"Преподаватель не указан";
+                return <div key={r.id} className="attestation-grid-card"><div className="attestation-grid-card-head"><b>{assessmentTimeLabel(r,data.config)}</b><button className="icon-btn danger" onClick={()=>remove(r.id)} title="Удалить экзамен"><Trash2 size={13}/></button></div><strong>{byId(subjects,r.subjectId)?.name||"Дисциплина не указана"}</strong><span>{r.kind}</span><small>{groupLabel}</small><small>{teacherLabel}</small>{r.roomId&&<small>Ауд. {byId(rooms,r.roomId)?.name||r.roomId}</small>}{r.note&&<small>{r.note}</small>}</div>;
+              })}<button type="button" className="attestation-grid-add" onClick={()=>openExamSlot(date,calendarSlotLabel(minutes))} title={`Добавить экзамен: ${formatDateDM(date)} ${calendarSlotLabel(minutes)}`}>+ экзамен</button></td>;
+            })}</tr>)}
+          </tbody></table></div>
+          {calendarOutside.length>0 && <div className="attestation-outside-time"><b>Назначения вне диапазона 07:00–22:00 или без времени</b><div>{calendarOutside.map((r)=><span key={r.id}>{formatDateDM(r.date)} · {assessmentTimeLabel(r,data.config)} · {byId(subjects,r.subjectId)?.name||"Аттестация"}</span>)}</div></div>}
+          <small className="muted">Нажмите «+ экзамен» в нужном дне и времени — дата и начало подставятся автоматически. Сетка использует шаг 30 минут, но сохраняет точное время, включая 09:15 или 10:45.</small>
+        </> : <div className="table-wrap attestation-editor-table"><table>
+          <thead><tr><th>Дата</th><th>Начало</th><th>Группы</th><th>Дисциплина</th><th>Форма</th><th>Преподаватели</th><th>Комиссия</th><th>Ауд.</th><th>Примечание</th><th className="col-actions" /></tr></thead>
+          <tbody>
+            {rows.map((r)=><tr key={r.id}><td>{formatRuDateFull(r.date)}</td><td><b>{assessmentTimeLabel(r,data.config)}</b></td><td>{assessmentGroupIds(r).map((id)=>byId(groups,id)?.name).filter(Boolean).join(", ")||"—"}</td><td>{byId(subjects,r.subjectId)?.name||""}</td><td>{r.kind}</td><td>{assessmentTeacherIds(r).map((id)=>byId(teachers,id)?.name).filter(Boolean).join(", ")||"—"}</td><td>{(r.commissionTeacherIds||[]).map((id)=>byId(teachers,id)?.name).filter(Boolean).join(", ")||"—"}</td><td>{byId(rooms,r.roomId)?.name||"—"}</td><td>{r.note}</td><td className="col-actions"><button className="icon-btn danger" onClick={()=>remove(r.id)} title="Удалить"><Trash2 size={15}/></button></td></tr>)}
+            {rows.length===0 && <tr><td colSpan={10} className="empty-row">На {year} уч. год записей пока нет</td></tr>}
+          </tbody>
+        </table></div>}
       </>}
 
       {subtab === "debt" && <>
@@ -26347,7 +26727,12 @@ function practiceRoomBusyReason(data, roomId, date, period, excludePracticeId = 
   if (scheduled) return `занята по расписанию: ${data.groups.find((g)=>g.id===scheduled.inst.groupId)?.name || "другая группа"}`;
   const retake = (data.retakes || []).find((r) => r.date === date && Number(r.period) === Number(period) && r.roomId === roomId);
   if (retake) return "занята пересдачей";
-  const att = (data.interimAssessments || []).find((a) => a.date === date && Number(a.period) === Number(period) && a.roomId === roomId);
+  const periodRange = parsePeriodClockRange(data.config?.periodTimes?.[Number(period)] || "");
+  const att = (data.interimAssessments || []).find((a) => {
+    if (a.date !== date || String(a.roomId || "") !== String(roomId)) return false;
+    const start = assessmentStartMinutes(a, data.config);
+    return periodRange && start != null ? start >= periodRange.start && start < periodRange.end : Number(a.period) === Number(period);
+  });
   if (att) return "занята аттестацией";
   return "";
 }
@@ -26849,7 +27234,11 @@ function ReadOnlySchedule({ data, kind, initialViewId = "", initialSpecialtyRout
   const currentAttYear = attYear || attYears[0] || currentAcademicYearLabel();
   const attRows = (data.interimAssessments || [])
     .filter((a) => a.academicYear === currentAttYear)
-    .filter((a) => kind === "group" ? a.groupId === viewId : (kind === "teacher" ? a.teacherId === viewId : a.roomId === viewId))
+    .filter((a) => kind === "group"
+      ? assessmentGroupIds(a).includes(String(viewId))
+      : kind === "teacher"
+        ? [...assessmentTeacherIds(a), ...(a.commissionTeacherIds || []).map(String)].includes(String(viewId))
+        : String(a.roomId || "") === String(viewId))
     .sort((a, b) => String(a.date || "").localeCompare(String(b.date || "")) || assessmentTimeLabel(a, data.config).localeCompare(assessmentTimeLabel(b, data.config)));
   const debtRowsForView = (data.debtLiquidations || [])
     .filter((a) => a.academicYear === currentAttYear)
@@ -27470,11 +27859,19 @@ function ReadOnlySchedule({ data, kind, initialViewId = "", initialSpecialtyRout
                     // v1668: «окна» — свободные пары строго МЕЖДУ уже идущими занятиями
                     // в этот день (не до первой и не после последней пары). Отменённые
                     // занятия не считаются занятыми — для человека это тоже свободное время.
+                    const roomAttestationPeriods = roomAttestations.flatMap((a) => {
+                      const start = assessmentStartMinutes(a, data.config);
+                      if (start == null) return Number.isFinite(Number(a.period)) ? [Number(a.period)] : [];
+                      return (data.config.periodTimes || []).flatMap((label, period) => {
+                        const range = parsePeriodClockRange(label);
+                        return range && start >= range.start && start < range.end ? [period] : [];
+                      });
+                    });
                     const dayOccupiedPeriods = [
                       ...publicRegular.filter((c) => !c.subOverride?.cancelled).map((c) => c.a.period),
                       ...retakesToday.map(({ retake }) => retake.period ?? 0),
                       ...roomPractices.map(({ booking }) => Number(booking.period)),
-                      ...roomAttestations.map((a)=>Number(a.period)),
+                      ...roomAttestationPeriods,
                       ...roomDebts.map((a)=>periodForExactTime(a.time)).filter((p)=>p != null),
                     ].filter((p) => Number.isFinite(p));
                     const roomFreePeriods = kind === "room" ? Array.from({length:Number(data.config.periodsPerDay || 0)},(_,p)=>p).filter((p)=>!dayOccupiedPeriods.includes(p)) : [];
@@ -27514,8 +27911,9 @@ function ReadOnlySchedule({ data, kind, initialViewId = "", initialSpecialtyRout
                         {roomAttestations.map((a)=><div key={`room_att_${a.id}`} className="public-event retake">
                           <div className="ev-row"><span className="ev-ico">🕐</span> <b>{assessmentTimeLabel(a, data.config)}</b></div>
                           <div className="ev-row ev-subject"><span className="ev-ico">🎓</span> Промежуточная аттестация: {byId(data.subjects,a.subjectId)?.name || a.kind || ""}</div>
-                          <div className="ev-row"><span className="ev-ico">👥</span> {byId(data.groups,a.groupId)?.name||""}</div>
-                          {a.teacherId && <div className="ev-row"><span className="ev-ico">👤</span> {byId(data.teachers,a.teacherId)?.name||""}</div>}
+                          <div className="ev-row"><span className="ev-ico">👥</span> {assessmentGroupIds(a).map((id)=>byId(data.groups,id)?.name).filter(Boolean).join(", ")}</div>
+                          {assessmentTeacherIds(a).length > 0 && <div className="ev-row"><span className="ev-ico">👤</span> {assessmentTeacherIds(a).map((id)=>byId(data.teachers,id)?.name).filter(Boolean).join(", ")}</div>}
+                          {(a.commissionTeacherIds || []).length > 0 && <div className="ev-row ev-subgroup">Комиссия: {(a.commissionTeacherIds || []).map((id)=>byId(data.teachers,id)?.name).filter(Boolean).join(", ")}</div>}
                         </div>)}
                         {roomDebts.map((a)=><div key={`room_debt_${a.id}`} className="public-event retake">
                           <div className="ev-row"><span className="ev-ico">🕐</span> <b>{a.time || "время уточняется"}</b>{periodForExactTime(a.time) == null ? " · вне сетки пар" : ` · ${periodForExactTime(a.time)+1} пара`}</div>
@@ -27681,15 +28079,17 @@ function ReadOnlySchedule({ data, kind, initialViewId = "", initialSpecialtyRout
                     <div className="public-day-head">{currentAttYear} учебный год</div>
                     {attRows.map((r) => {
                       const subj = byId(data.subjects, r.subjectId)?.name || "";
-                      const teacher = byId(data.teachers, r.teacherId)?.name || "";
-                      const group = byId(data.groups, r.groupId)?.name || "";
+                      const teacherNames = assessmentTeacherIds(r).map((id) => byId(data.teachers, id)?.name).filter(Boolean);
+                      const groupNames = assessmentGroupIds(r).map((id) => byId(data.groups, id)?.name).filter(Boolean);
                       const room = byId(data.rooms, r.roomId)?.name || "";
+                      const commissionNames = (r.commissionTeacherIds || []).map((id) => byId(data.teachers, id)?.name).filter(Boolean);
                       return (
                         <div key={r.id} className="public-event">
                           <div className="ev-row"><span className="ev-ico">📅</span> {formatRuDateFull(r.date)}, {assessmentTimeLabel(r, data.config)}</div>
                           <div className="ev-row ev-subject"><span className="ev-ico">🎓</span> {subj}, {r.kind}</div>
-                          <div className="ev-row"><span className="ev-ico">📍</span> ауд. {room}</div>
-                          <div className="ev-row"><span className="ev-ico">👤</span> {kind === "group" ? teacher : group}</div>
+                          <div className="ev-row"><span className="ev-ico">📍</span> {room ? `ауд. ${room}` : "Аудитория не указана"}</div>
+                          <div className="ev-row"><span className="ev-ico">👥</span> {kind === "group" ? teacherNames.join(", ") || "Преподаватель не указан" : groupNames.join(", ") || "Группа не указана"}</div>
+                          {commissionNames.length > 0 && <div className="ev-row ev-subgroup">Комиссия: {commissionNames.join(", ")}</div>}
                           {r.note && <div className="ev-row ev-subgroup">{r.note}</div>}
                         </div>
                       );

@@ -70,3 +70,41 @@
 .public-stream-group-links{display:inline;line-height:1.5;vertical-align:baseline}
 .public-stream-group-links .public-teacher-link{display:inline;white-space:nowrap}
 .public-stream-group-separator{white-space:pre;color:inherit;text-decoration:none}
+
+
+/* Weekly exam-placement calendar and compact multi-participant form. */
+.attestation-view-switch{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.attestation-form-panel{display:grid;gap:12px;margin:10px 0 16px;padding:16px}
+.attestation-form-head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.attestation-form-head h3{margin:0;font-size:16px}
+.attestation-form-grid{grid-template-columns:repeat(4,minmax(175px,1fr));align-items:end}
+.attestation-form-grid>label{display:flex;flex-direction:column;gap:5px;min-width:0;font-size:12px;font-weight:650;color:var(--ink-soft)}
+.attestation-form-grid input,.attestation-form-grid select{width:100%;min-width:0}
+.attestation-commission-line{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.attestation-commission-panel{margin:0;padding:12px}
+.attestation-form-actions{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding-top:4px;border-top:1px solid var(--line)}
+.attestation-calendar-toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:12px 0}
+.attestation-calendar-toolbar>.searchable-select{min-width:230px;max-width:340px}
+.attestation-week-nav{display:flex;align-items:center;gap:6px;margin-left:auto}
+.attestation-week-nav input{min-height:36px;border:1px solid var(--line);border-radius:8px;padding:6px 8px;background:var(--panel)}
+.attestation-calendar-scroll{overflow:auto;max-height:72vh;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
+.attestation-calendar-table{width:100%;min-width:1180px;table-layout:fixed;border-collapse:separate;border-spacing:0;font-size:12px}
+.attestation-calendar-table th,.attestation-calendar-table td{border-right:1px solid var(--line);border-bottom:1px solid var(--line);vertical-align:top;padding:5px}
+.attestation-calendar-table thead th{position:sticky;top:0;z-index:4;background:#f3f5f8;text-align:center;height:48px}
+.attestation-calendar-table thead th small{display:block;color:var(--ink-soft);font-weight:500;margin-top:3px}
+.attestation-calendar-table .att-time-col{position:sticky;left:0;z-index:3;width:76px;min-width:76px;max-width:76px;background:#f7f8fa;text-align:center;vertical-align:middle;font-variant-numeric:tabular-nums}
+.attestation-calendar-table thead .att-time-col{z-index:5}
+.attestation-calendar-table td{min-width:150px;height:68px;background:#fff}
+.attestation-calendar-cell{display:flex;flex-direction:column;gap:5px}
+.attestation-grid-card{display:grid;gap:3px;padding:7px 8px;border:1px solid #b9cce0;border-left:4px solid #3977ad;border-radius:8px;background:#eef5fc;color:#20384e;overflow-wrap:anywhere}
+.attestation-grid-card-head{display:flex;justify-content:space-between;align-items:center;gap:6px;font-variant-numeric:tabular-nums}
+.attestation-grid-card>strong{font-size:12px;line-height:1.25}
+.attestation-grid-card>span,.attestation-grid-card>small{font-size:11px;line-height:1.25;color:#4b5f72}
+.attestation-grid-card .icon-btn{width:22px;height:22px;min-width:22px}
+.attestation-grid-add{align-self:flex-start;border:1px dashed #bdc8d4;border-radius:6px;padding:3px 7px;background:#fff;color:#5e7183;font-size:10px;cursor:pointer;opacity:.78}
+.attestation-grid-add:hover{opacity:1;border-color:#3977ad;color:#245c8e;background:#f3f8fd}
+.attestation-outside-time{display:grid;gap:6px;margin-top:12px;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--panel)}
+.attestation-outside-time>div{display:flex;gap:8px;flex-wrap:wrap}
+.attestation-outside-time span{font-size:12px;padding:4px 7px;border-radius:6px;background:#f2f4f6}
+@media(max-width:1100px){.attestation-form-grid{grid-template-columns:repeat(2,minmax(160px,1fr))}}
+@media(max-width:650px){.attestation-form-grid{grid-template-columns:1fr}.attestation-week-nav{margin-left:0;width:100%}.attestation-week-nav input{flex:1;min-width:120px}.attestation-form-actions{align-items:flex-start;flex-direction:column}}
