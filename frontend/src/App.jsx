@@ -26458,7 +26458,7 @@ function AttestationPanel({ data, set, onPublish }) {
   const [commissionOpen, setCommissionOpen] = useState(false);
   const examFormPanelRef = useRef(null);
   useEffect(() => { if (formOpen) examFormPanelRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" }); }, [formOpen]);
-  const [mainView, setMainView] = useState("grid");
+  const [mainView, setMainView] = useState("table");
   const [calendarMode, setCalendarMode] = useState("all");
   const [calendarEntityId, setCalendarEntityId] = useState("");
   const [calendarMonday, setCalendarMonday] = useState(() => mondayOf(todayISO()));
@@ -26569,13 +26569,16 @@ function AttestationPanel({ data, set, onPublish }) {
   };
   const commissionNames = (form.commissionTeacherIds || []).map((id) => byId(teachers, id)?.name).filter(Boolean);
   const gridDates = Array.from({ length: 7 }, (_, i) => addDays(calendarMonday, i));
-  const calendarRows = rows.filter((r) => {
-    if (String(r.date || "") < gridDates[0] || String(r.date || "") > gridDates[6]) return false;
-    if (calendarMode !== "all" && !calendarEntityId) return false;
-    if (calendarMode === "group" && calendarEntityId && !assessmentGroupIds(r).includes(String(calendarEntityId))) return false;
-    if (calendarMode === "teacher" && calendarEntityId && ![...assessmentTeacherIds(r), ...(r.commissionTeacherIds || []).map(String)].includes(String(calendarEntityId))) return false;
-    return true;
-  });
+  const scopedRows = rows.filter(r => calendarMode === "all" || (calendarEntityId && (calendarMode === "group" ? assessmentGroupIds(r).includes(String(calendarEntityId)) : [...assessmentTeacherIds(r), ...(r.commissionTeacherIds || []).map(String)].includes(String(calendarEntityId)))));
+  const calendarRows = scopedRows.filter(r => r.date >= gridDates[0] && r.date <= gridDates[6]);
+  const scopeOptions = (calendarMode === "group" ? groups : teachers).map(x => ({value:String(x.id), label:x.name})).sort((a,b)=>a.label.localeCompare(b.label,"ru",{numeric:true}));
+  const selectScope = (mode, id = "") => {
+    setCalendarMode(mode); setCalendarEntityId(id);
+    const first = rows.find(r => mode === "group" ? assessmentGroupIds(r).includes(String(id)) : mode === "teacher" ? [...assessmentTeacherIds(r), ...(r.commissionTeacherIds || []).map(String)].includes(String(id)) : true);
+    if (first?.date) setCalendarMonday(mondayOf(first.date));
+  };
+  const scopeIndex = scopeOptions.findIndex(x=>x.value===calendarEntityId);
+  const renderNames = (names) => names.length ? <div className="att-name-list">{names.map((name,i)=><div key={i}>{name}</div>)}</div> : <span className="muted">—</span>;
   const calendarStartMinutes = 7 * 60;
   const calendarSlots = Array.from({ length: 31 }, (_, i) => calendarStartMinutes + i * 30);
   const calendarSlotLabel = (minutes) => `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
@@ -26658,7 +26661,7 @@ function AttestationPanel({ data, set, onPublish }) {
   };
 
   return (
-    <div className="section">
+    <div className="section attestation-section">
       <header className="section-head">
         <h1>Промежуточная аттестация</h1>
         <p>Основная аттестация и ликвидация академической задолженности ведутся раздельно.</p>
@@ -26714,35 +26717,47 @@ function AttestationPanel({ data, set, onPublish }) {
           <div className="attestation-form-actions"><small className="muted">Время начала задаётся свободно, не привязано к номерам пар. Продолжительность не задаётся.</small><div><button className="btn ghost sm" onClick={()=>{setFormOpen(false);setCommissionOpen(false);}}>Отмена</button> <button className="btn primary sm" onClick={addEntry} disabled={!selectedGroupIds.length || !form.subjectId || !selectedTeacherIds.length || !form.date || !validTime || formConflicts.length > 0}>Сохранить экзамен</button></div></div>
         </div>}
 
+        <div className="att-filter-bar">
+          <div className="attestation-view-switch" aria-label="Просмотр аттестации">
+            {[["all","Все экзамены"],["group","По группам"],["teacher","По преподавателям"]].map(([mode,label])=><button key={mode} type="button" className={calendarMode===mode?"btn primary sm":"btn ghost sm"} aria-pressed={calendarMode===mode} onClick={()=>{selectScope(mode);setMainView("table");}}>{label}</button>)}
+          </div>
+          {calendarMode!=="all" && <div className="att-scope-picker">
+            <button className="btn ghost sm" disabled={scopeIndex<=0} onClick={()=>selectScope(calendarMode,scopeOptions[scopeIndex-1].value)} aria-label="Предыдущий">←</button>
+            <SearchableSelect value={calendarEntityId} onChange={id=>selectScope(calendarMode,id)} options={scopeOptions} placeholder={calendarMode==="group"?"Найти группу…":"Найти преподавателя…"}/>
+            <button className="btn ghost sm" disabled={scopeIndex>=scopeOptions.length-1} onClick={()=>selectScope(calendarMode,scopeOptions[scopeIndex+1].value)} aria-label="Следующий">→</button>
+          </div>}
+          <span className="att-count">Назначений: {scopedRows.length} из {rows.length} · {year}</span>
+        </div>
+        {calendarMode!=="all" && !calendarEntityId && <div className="notice">Выберите {calendarMode==="group"?"группу":"преподавателя"}. Таблица покажет все назначения за учебный год.</div>}
         {mainView === "grid" ? <>
           <div className="schedule-toolbar attestation-calendar-toolbar">
-            <select value={calendarMode} onChange={(e)=>{setCalendarMode(e.target.value);setCalendarEntityId("");}} aria-label="Режим календаря">
-              <option value="all">Все группы</option><option value="group">По группе</option><option value="teacher">По преподавателю</option>
-            </select>
-            {calendarMode === "group" && <SearchableSelect value={calendarEntityId} onChange={setCalendarEntityId} options={groups.map((g)=>({value:g.id,label:g.name}))} placeholder="Выберите группу…" />}
-            {calendarMode === "teacher" && <SearchableSelect value={calendarEntityId} onChange={setCalendarEntityId} options={teachers.map((t)=>({value:t.id,label:t.name}))} placeholder="Выберите преподавателя…" />}
             <div className="attestation-week-nav"><button className="btn ghost sm" onClick={()=>setCalendarMonday((v)=>addDays(v,-7))} aria-label="Предыдущая неделя">←</button><input type="date" value={calendarMonday} onChange={(e)=>{if(e.target.value)setCalendarMonday(mondayOf(e.target.value));}} aria-label="Неделя календаря"/><button className="btn ghost sm" onClick={()=>setCalendarMonday(mondayOf(todayISO()))}>Сегодня</button><button className="btn ghost sm" onClick={()=>setCalendarMonday((v)=>addDays(v,7))} aria-label="Следующая неделя">→</button></div>
           </div>
-          {calendarMode !== "all" && !calendarEntityId && <div className="notice">Выберите {calendarMode === "group" ? "группу" : "преподавателя"}, чтобы отфильтровать календарь.</div>}
+          <div className="att-week-count">Назначений на этой неделе: {calendarRows.length}</div>
           <div className="attestation-calendar-scroll"><table className="attestation-calendar-table"><thead><tr><th className="att-time-col">Начало</th>{gridDates.map((date)=> <th key={date}><b>{DAY_LABELS_FULL[weekdayOf(date)]}</b><small>{formatDateDM(date)}</small></th>)}</tr></thead><tbody>
             {calendarSlots.map((minutes,slot)=> <tr key={minutes}><th className="att-time-col">{calendarSlotLabel(minutes)}</th>{gridDates.map((date)=>{
               const cellRows=calendarCells.get(`${date}|${slot}`)||[];
-              return <td key={date} className="attestation-calendar-cell">{cellRows.map((r)=>{
+              return <td key={date} className="attestation-calendar-cell"><div className="att-cell-content">{cellRows.map((r)=>{
                 const groupLabel=assessmentGroupNames(r,id=>byId(groups,id)?.name).join(", ")||"Группа не указана";
                 const teacherLabel=assessmentTeacherIds(r).map((id)=>byId(teachers,id)?.name).filter(Boolean).join(", ")||"Преподаватель не указан";
                 return <div key={r.id} className="attestation-grid-card"><div className="attestation-grid-card-head"><b>{assessmentTimeLabel(r,data.config)}</b><button className="icon-btn danger" onClick={()=>remove(r.id)} title="Удалить экзамен"><Trash2 size={13}/></button></div><strong>{byId(subjects,r.subjectId)?.name||"Дисциплина не указана"}</strong><span>{r.kind}</span><small>{groupLabel}</small><small>{teacherLabel}</small>{assessmentRoomIds(r).length>0&&<small>Ауд. {assessmentRoomNames(r,id=>byId(rooms,id)?.name)}</small>}{r.note&&<small>{r.note}</small>}</div>;
-              })}<button type="button" className="attestation-grid-add" onClick={()=>openExamSlot(date,calendarSlotLabel(minutes))} title={`Добавить экзамен: ${formatDateDM(date)} ${calendarSlotLabel(minutes)}`}>+ экзамен</button></td>;
+              })}<button type="button" className="attestation-grid-add" onClick={()=>openExamSlot(date,calendarSlotLabel(minutes))} title={`Добавить экзамен: ${formatDateDM(date)} ${calendarSlotLabel(minutes)}`}>+ экзамен</button></div></td>;
             })}</tr>)}
           </tbody></table></div>
           {calendarOutside.length>0 && <div className="attestation-outside-time"><b>Назначения вне диапазона 07:00–22:00 или без времени</b><div>{calendarOutside.map((r)=><span key={r.id}>{formatDateDM(r.date)} · {assessmentTimeLabel(r,data.config)} · {byId(subjects,r.subjectId)?.name||"Аттестация"}</span>)}</div></div>}
           <small className="muted">Нажмите «+ экзамен» в нужном дне и времени — дата и начало подставятся автоматически. Сетка использует шаг 30 минут, но сохраняет точное время, включая 09:15 или 10:45.</small>
-        </> : <div className="table-wrap attestation-editor-table"><table>
-          <thead><tr><th>Дата</th><th>Начало</th><th>Группы</th><th>Дисциплина</th><th>Форма</th><th>Преподаватели</th><th>Комиссия</th><th>Ауд.</th><th>Примечание</th><th className="col-actions" /></tr></thead>
+        </> : <div className="attestation-editor-table"><table>
+          <colgroup><col style={{width:130}}/><col style={{width:155}}/><col style={{width:270}}/><col style={{width:245}}/><col style={{width:115}}/><col style={{width:170}}/><col style={{width:48}}/></colgroup>
+          <thead><tr><th>Дата и время</th><th>Группы</th><th>Дисциплина / форма</th><th>Преподаватели / комиссия</th><th>Аудитории</th><th>Примечание</th><th aria-label="Действия"/></tr></thead>
           <tbody>
-            {rows.map((r)=><tr key={r.id}><td>{formatRuDateFull(r.date)}</td><td><b>{assessmentTimeLabel(r,data.config)}</b></td><td>{assessmentGroupNames(r,id=>byId(groups,id)?.name).join(", ")||"—"}</td><td>{byId(subjects,r.subjectId)?.name||""}</td><td>{r.kind}</td><td>{assessmentTeacherIds(r).map((id)=>byId(teachers,id)?.name).filter(Boolean).join(", ")||"—"}</td><td>{(r.commissionTeacherIds||[]).map((id)=>byId(teachers,id)?.name).filter(Boolean).join(", ")||"—"}</td><td>{assessmentRoomNames(r,id=>byId(rooms,id)?.name)||"—"}</td><td>{r.note}</td><td className="col-actions"><button className="icon-btn danger" onClick={()=>remove(r.id)} title="Удалить"><Trash2 size={15}/></button></td></tr>)}
-            {rows.length===0 && <tr><td colSpan={10} className="empty-row">На {year} уч. год записей пока нет</td></tr>}
+            {scopedRows.map((r,i)=><Fragment key={r.id}>
+              {(i===0 || scopedRows[i-1].date!==r.date) && <tr className="att-date-divider"><td colSpan={7}>{formatRuDateFull(r.date)}</td></tr>}
+              <tr><td className="att-table-time"><b>{assessmentTimeLabel(r,data.config)}</b></td><td>{renderNames(assessmentGroupNames(r,id=>byId(groups,id)?.name || id))}</td><td><strong>{byId(subjects,r.subjectId)?.name||"—"}</strong><div className="att-kind">{r.kind}</div></td><td>{renderNames(assessmentTeacherIds(r).map(id=>byId(teachers,id)?.name||id))}{(r.commissionTeacherIds||[]).length>0 && <div className="att-commission-detail"><small>Комиссия</small>{renderNames(r.commissionTeacherIds.map(id=>byId(teachers,id)?.name||id))}</div>}</td><td>{renderNames(assessmentRoomIds(r).map(id=>byId(rooms,id)?.name||id))}</td><td>{r.note||"—"}</td><td><button className="icon-btn danger" onClick={()=>remove(r.id)} title="Удалить экзамен" aria-label="Удалить экзамен"><Trash2 size={15}/></button></td></tr>
+            </Fragment>)}
+            {scopedRows.length===0 && <tr><td colSpan={7} className="empty-row">{calendarMode!=="all" && !calendarEntityId?"Выберите группу или преподавателя":"Нет назначений по выбранным условиям"}</td></tr>}
           </tbody>
         </table></div>}
+
       </>}
 
       {subtab === "debt" && <>
@@ -32636,6 +32651,56 @@ function ConfigPanel({ config, setConfig }) {
 /* ============================== styles ============================== */
 
 const CSS = `
+.attestation-view-switch{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.attestation-form-panel{display:grid;gap:12px;margin:10px 0 16px;padding:16px}
+.attestation-form-head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.attestation-form-head h3{margin:0;font-size:16px}
+.attestation-form-grid{grid-template-columns:repeat(4,minmax(175px,1fr));align-items:end}
+.attestation-form-grid>label{display:flex;flex-direction:column;gap:5px;min-width:0;font-size:12px;font-weight:650;color:var(--ink-soft)}
+.attestation-form-grid input,.attestation-form-grid select{width:100%;min-width:0}
+.attestation-commission-line{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.attestation-commission-panel{margin:0;padding:12px}
+.attestation-form-actions{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding-top:4px;border-top:1px solid var(--line)}
+.attestation-calendar-toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:12px 0}
+.attestation-calendar-toolbar>.searchable-select{min-width:230px;max-width:340px}
+.attestation-week-nav{display:flex;align-items:center;gap:6px;margin-left:auto}
+.attestation-week-nav input{min-height:36px;border:1px solid var(--line);border-radius:8px;padding:6px 8px;background:var(--panel)}
+.attestation-calendar-scroll{overflow:auto;max-height:72vh;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
+.attestation-calendar-table{width:100%;min-width:1180px;table-layout:fixed;border-collapse:separate;border-spacing:0;font-size:12px}
+.attestation-calendar-table th,.attestation-calendar-table td{border-right:1px solid var(--line);border-bottom:1px solid var(--line);vertical-align:top;padding:5px}
+.attestation-calendar-table thead th{position:sticky;top:0;z-index:4;background:#f3f5f8;text-align:center;height:48px}
+.attestation-calendar-table thead th small{display:block;color:var(--ink-soft);font-weight:500;margin-top:3px}
+.attestation-calendar-table .att-time-col{position:sticky;left:0;z-index:3;width:76px;min-width:76px;max-width:76px;background:#f7f8fa;text-align:center;vertical-align:middle;font-variant-numeric:tabular-nums}
+.attestation-calendar-table thead .att-time-col{z-index:5}
+.attestation-calendar-table td{min-width:150px;height:68px;background:#fff}
+.attestation-calendar-table td.attestation-calendar-cell{display:table-cell;vertical-align:top}.att-cell-content{display:flex;flex-direction:column;gap:8px;min-width:0}
+.attestation-grid-card{display:grid;gap:3px;padding:7px 8px;border:1px solid #b9cce0;border-left:4px solid #3977ad;border-radius:8px;background:#eef5fc;color:#20384e;overflow-wrap:anywhere}
+.attestation-grid-card-head{display:flex;justify-content:space-between;align-items:center;gap:6px;font-variant-numeric:tabular-nums}
+.attestation-grid-card>strong{font-size:12px;line-height:1.25}
+.attestation-grid-card>span,.attestation-grid-card>small{font-size:11px;line-height:1.25;color:#4b5f72}
+.attestation-grid-card .icon-btn{width:22px;height:22px;min-width:22px}
+.attestation-grid-add{align-self:flex-start;border:1px dashed #bdc8d4;border-radius:6px;padding:3px 7px;background:#fff;color:#5e7183;font-size:10px;cursor:pointer;opacity:.78}
+.attestation-grid-add:hover{opacity:1;border-color:#3977ad;color:#245c8e;background:#f3f8fd}
+.attestation-outside-time{display:grid;gap:6px;margin-top:12px;padding:12px;border:1px solid var(--line);border-radius:10px;background:var(--panel)}
+.attestation-outside-time>div{display:flex;gap:8px;flex-wrap:wrap}
+.attestation-outside-time span{font-size:12px;padding:4px 7px;border-radius:6px;background:#f2f4f6}
+@media(max-width:1100px){.attestation-form-grid{grid-template-columns:repeat(2,minmax(160px,1fr))}}
+@media(max-width:650px){.attestation-form-grid{grid-template-columns:1fr}.attestation-week-nav{margin-left:0;width:100%}.attestation-week-nav input{flex:1;min-width:120px}.attestation-form-actions{align-items:flex-start;flex-direction:column}}
+
+.attestation-section{min-width:0;max-width:100%}
+.attestation-section .att-filter-bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:14px 0;padding:12px;border:1px solid var(--line);border-radius:10px;background:#fff}
+.att-scope-picker{display:flex;align-items:center;gap:6px;flex:1 1 300px;max-width:470px;min-width:0}
+.att-scope-picker .ss-wrap{flex:1;min-width:0;width:auto}.att-scope-picker .ss-input{width:100%}.att-count,.att-week-count{font-size:12px;color:var(--ink-soft)}
+.attestation-section .attestation-editor-table{width:100%;max-width:100%;overflow:auto;max-height:72vh;border:1px solid var(--line);border-radius:10px;background:#fff}
+.attestation-section .attestation-editor-table table{table-layout:fixed;min-width:1133px;width:100%;margin:0;border-collapse:separate;border-spacing:0}
+.attestation-section .attestation-editor-table th,.attestation-section .attestation-editor-table td{padding:12px 14px;vertical-align:top;white-space:normal;overflow-wrap:break-word;line-height:1.45;border-right:1px solid var(--line);border-bottom:1px solid var(--line);font-size:13px}
+.attestation-section .attestation-editor-table th{position:sticky;top:0;z-index:2;background:#eaf0f5;font-size:12px;letter-spacing:0;text-transform:none;text-align:left}
+.attestation-section .attestation-editor-table tr.att-date-divider td{background:#f0f3f6;color:#34465a;font-size:12px;font-weight:700;padding:8px 14px}
+.attestation-section .attestation-editor-table td:last-child,.attestation-section .attestation-editor-table th:last-child{border-right:0;padding:9px 5px}
+.attestation-section .attestation-editor-table tr.att-date-divider td{padding:8px 14px}
+.att-table-time{font-variant-numeric:tabular-nums}.att-name-list{display:flex;flex-direction:column;gap:5px}.att-kind{margin-top:5px;font-size:12px;color:var(--ink-soft)}.att-commission-detail{margin-top:9px;padding-top:8px;border-top:1px dashed var(--line)}.att-commission-detail small{display:block;color:var(--ink-soft);margin-bottom:4px}
+.attestation-section .attestation-calendar-scroll{max-width:100%;width:100%;background:#fff}.attestation-section .attestation-calendar-table{min-width:1600px;margin:0}.attestation-section .attestation-calendar-table th{letter-spacing:0;text-transform:none}.attestation-section .attestation-calendar-table td{padding:7px}.attestation-section .attestation-grid-card{gap:5px;padding:9px;white-space:normal;word-break:normal;overflow-wrap:break-word}.attestation-section .attestation-grid-card>strong{font-size:13px;line-height:1.4}.attestation-section .attestation-grid-card>small{font-size:12px;line-height:1.4}.attestation-section .attestation-form-grid{grid-template-columns:repeat(auto-fit,minmax(210px,1fr))}.attestation-week-nav{flex-wrap:wrap}
+
 @import url('https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=IBM+Plex+Mono:wght@400;500;600&display=swap');
 
 :root {
