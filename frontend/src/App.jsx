@@ -26446,6 +26446,126 @@ function ExamWeeksPanel({ data, set }) {
   </div>;
 }
 
+// Word-compatible export: schedule of exams and consultations grouped by study group.
+function assessmentOrderHtml({ rows, groups, subjects, teachers, rooms, config, year, order }) {
+  const esc = value => String(value ?? "").replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
+  const name = (items,id) => (items || []).find(x=>String(x.id)===String(id))?.name || id || "—";
+  const date = value => /^\d{4}-\d{2}-\d{2}$/.test(String(value)) ? String(value).split("-").reverse().join(".") : value || "";
+  const time = value => value ? String(value) : "";
+  const isExam = kind => /экзамен/i.test(String(kind || ""));
+  const isConsultation = kind => /консультац/i.test(String(kind || ""));
+  const participantText = entry => {
+    const teachersText = assessmentTeacherIds(entry).map(t=>esc(name(teachers,t))).join("<br>");
+    const commissionText = (entry.commissionTeacherIds || []).map(t=>esc(name(teachers,t))).join("<br>");
+    if (teachersText && commissionText) return `${teachersText}<br>${commissionText}`;
+    return teachersText || commissionText || "—";
+  };
+  const roomText = entry => assessmentRoomNames(entry, id => name(rooms, id)) || "";
+  const ids = [...new Set(rows.flatMap(assessmentGroupIds))].filter(id => !order.groupId || id === String(order.groupId));
+  ids.sort((a,b)=>String(name(groups,a)).localeCompare(String(name(groups,b)),"ru",{numeric:true}));
+  const sections = ids.map(id => {
+    const bucket = new Map();
+    for (const row of rows.filter(r => assessmentGroupIds(r).includes(id))) {
+      const subgroup = assessmentSubgroup(row, id);
+      const teacherKey = assessmentTeacherIds(row).join(",");
+      const commissionKey = (row.commissionTeacherIds || []).map(String).join(",");
+      const key = [String(row.subjectId || ""), String(subgroup || 0), teacherKey, commissionKey].join("|");
+      if (!bucket.has(key)) {
+        bucket.set(key, {
+          subjectId: row.subjectId,
+          subgroup,
+          teacherIds: assessmentTeacherIds(row),
+          commissionTeacherIds: (row.commissionTeacherIds || []).map(String),
+          consult: null,
+          exam: null,
+          notes: [],
+        });
+      }
+      const target = bucket.get(key);
+      if (row.note && !target.notes.includes(row.note)) target.notes.push(row.note);
+      if (isConsultation(row.kind)) {
+        if (!target.consult || String(row.date || "") < String(target.consult.date || "") || (String(row.date || "") === String(target.consult.date || "") && (assessmentStartMinutes(row, config) ?? 9999) < (assessmentStartMinutes(target.consult, config) ?? 9999))) target.consult = row;
+      } else if (isExam(row.kind)) {
+        if (!target.exam || String(row.date || "") < String(target.exam.date || "") || (String(row.date || "") === String(target.exam.date || "") && (assessmentStartMinutes(row, config) ?? 9999) < (assessmentStartMinutes(target.exam, config) ?? 9999))) target.exam = row;
+      }
+    }
+    const items = [...bucket.values()].sort((a,b) => {
+      const aDate = String(a.exam?.date || a.consult?.date || "9999-99-99");
+      const bDate = String(b.exam?.date || b.consult?.date || "9999-99-99");
+      if (aDate !== bDate) return aDate.localeCompare(bDate);
+      const aTime = assessmentStartMinutes(a.exam || a.consult || {}, config) ?? 9999;
+      const bTime = assessmentStartMinutes(b.exam || b.consult || {}, config) ?? 9999;
+      if (aTime !== bTime) return aTime - bTime;
+      return String(name(subjects,a.subjectId)).localeCompare(String(name(subjects,b.subjectId)), "ru");
+    });
+    if (!items.length) return "";
+    const body = items.map(item => {
+      const subjectName = esc(name(subjects, item.subjectId));
+      const subgroupLabel = item.subgroup ? `<div class="subgroup">Подгруппа ${item.subgroup}</div>` : "";
+      const consult = item.consult;
+      const exam = item.exam;
+      return `<tr>
+        <td class="subject-cell">${subjectName}${subgroupLabel}</td>
+        <td>${participantText({ teacherIds: item.teacherIds, commissionTeacherIds: item.commissionTeacherIds })}</td>
+        <td class="c">${esc(date(consult?.date))}</td>
+        <td class="c">${esc(consult ? assessmentTimeLabel(consult, config) : "")}</td>
+        <td class="c">${esc(consult ? roomText(consult) : "")}</td>
+        <td class="c">${esc(date(exam?.date))}</td>
+        <td class="c">${esc(exam ? assessmentTimeLabel(exam, config) : "")}</td>
+        <td class="c">${esc(exam ? roomText(exam) : "")}</td>
+      </tr>`;
+    }).join("");
+    return `<div class="group-block">
+      <table>
+        <thead>
+          <tr><th colspan="8" class="group-title">${esc(name(groups,id))}</th></tr>
+          <tr>
+            <th rowspan="2" class="subject-head">Дисциплина</th>
+            <th rowspan="2" class="teacher-head">ФИО преподавателя /<br>комиссия</th>
+            <th colspan="3">Консультация</th>
+            <th colspan="3">Экзамен</th>
+          </tr>
+          <tr>
+            <th>Дата</th><th>Время</th><th>Каб.</th>
+            <th>Дата</th><th>Время</th><th>Каб.</th>
+          </tr>
+        </thead>
+        <tbody>${body}</tbody>
+      </table>
+    </div>`;
+  }).filter(Boolean).join("");
+  const periodLine = order.from && order.to
+    ? `с ${esc(date(order.from))} по ${esc(date(order.to))} ${esc(year)} учебного года`
+    : (order.from ? `с ${esc(date(order.from))} ${esc(year)} учебного года` : (order.to ? `по ${esc(date(order.to))} ${esc(year)} учебного года` : `${esc(year)} учебного года`));
+  return `<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><title>Расписание экзаменов и консультаций</title><style>
+    @page{size:A4 portrait;margin:12mm 12mm 14mm;}
+    body{font-family:'Times New Roman',serif;font-size:11pt;color:#000;}
+    .approve{width:220px;margin-left:auto;text-align:center;line-height:1.2;margin-bottom:10mm;}
+    .approve .line{margin-top:12mm;border-bottom:1px solid #000;height:0;}
+    h1{margin:0;text-align:center;font-size:13.5pt;font-weight:700;letter-spacing:.02em;}
+    .subtitle{text-align:center;font-size:10.5pt;line-height:1.25;}
+    .subtitle + .subtitle{margin-top:1.5mm;}
+    .group-block{margin-top:4mm;page-break-inside:avoid;}
+    table{width:100%;border-collapse:collapse;table-layout:fixed;margin-top:1.5mm;}
+    th,td{border:1px solid #444;padding:2.2mm 1.6mm;vertical-align:middle;font-size:9pt;line-height:1.15;}
+    th{font-weight:700;text-align:center;}
+    td{vertical-align:top;}
+    .group-title{font-size:10pt;background:#fff;}
+    .subject-head{width:23%;}
+    .teacher-head{width:24%;}
+    .c{text-align:center;vertical-align:middle;}
+    .subject-cell{font-weight:700;}
+    .subgroup{font-weight:400;font-size:8.2pt;margin-top:1mm;}
+  </style></head><body>
+  <div class="approve"><div>«УТВЕРЖДАЮ»</div><div>${esc(order.approverTitle || "")}</div><div class="line"></div><div>${esc(order.approverName || "")}</div></div>
+  <h1>РАСПИСАНИЕ ЭКЗАМЕНОВ И КОНСУЛЬТАЦИЙ</h1>
+  <div class="subtitle">для студентов ${esc(order.studyForm || "очной формы обучения")}</div>
+  ${order.program ? `<div class="subtitle">${esc(order.program)}</div>` : ""}
+  <div class="subtitle">${periodLine}</div>
+  ${sections || "<p>Нет записей за выбранный период.</p>"}
+  </body></html>`;
+}
+
 function AttestationPanel({ data, set, onPublish }) {
   const { groups, subjects, teachers, rooms } = data;
   const years = [...new Set([
@@ -26459,6 +26579,8 @@ function AttestationPanel({ data, set, onPublish }) {
   const examFormPanelRef = useRef(null);
   useEffect(() => { if (formOpen) examFormPanelRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" }); }, [formOpen]);
   const [mainView, setMainView] = useState("table");
+  const [orderOpen,setOrderOpen]=useState(false);
+  const [order,setOrder]=useState({groupId:"",from:"",to:"",studyForm:"очной формы обучения",program:"",approverTitle:"Директор КТМУ",approverName:""});
   const [calendarMode, setCalendarMode] = useState("all");
   const [calendarEntityId, setCalendarEntityId] = useState("");
   const [calendarMonday, setCalendarMonday] = useState(() => mondayOf(todayISO()));
@@ -26491,6 +26613,16 @@ function AttestationPanel({ data, set, onPublish }) {
   const rows = (data.interimAssessments || [])
     .filter((a) => a.academicYear === year)
     .sort((a, b) => String(a.date || "").localeCompare(String(b.date || "")) || assessmentTimeLabel(a, data.config).localeCompare(assessmentTimeLabel(b, data.config)));
+
+  const orderRows = rows.filter(r=>(/экзамен/i.test(String(r.kind||"")) || /консультац/i.test(String(r.kind||""))) && assessmentGroupIds(r).length && (!order.groupId || assessmentGroupIds(r).includes(String(order.groupId))) && (!order.from || String(r.date||"")>=order.from) && (!order.to || String(r.date||"")<=order.to));
+  const orderValid = orderRows.length>0 && (!order.from || !order.to || order.from<=order.to);
+  const downloadOrder = () => {
+    if (!orderValid) return;
+    const html=assessmentOrderHtml({rows:orderRows,groups,subjects,teachers,rooms,config:data.config,year,order});
+    const url=URL.createObjectURL(new Blob(["﻿",html],{type:"application/msword;charset=utf-8"}));
+    const link=document.createElement("a"); link.href=url; link.download=`Расписание_экзаменов_и_консультаций_${year}_${order.groupId?groups.find(g=>String(g.id)===String(order.groupId))?.name||order.groupId:"все_группы"}.doc`.replace(/[\/:*?"<>|]/g,"_");
+    document.body.appendChild(link); link.click(); link.remove(); setTimeout(()=>URL.revokeObjectURL(url),1000);
+  };
 
   const selectedGroupIds = [...new Set((form.groupIds || []).filter(Boolean).map(String))].slice(0, 2);
   const selectedTeacherIds = [...new Set((form.teacherIds || []).filter(Boolean).map(String))].slice(0, 2);
@@ -26687,9 +26819,29 @@ function AttestationPanel({ data, set, onPublish }) {
           </div>
           <div style={{display:"flex",gap:8,alignItems:"center",flexWrap:"wrap"}}>
             <button className="btn primary sm" onClick={() => setFormOpen((v) => !v)}><Plus size={14} /> {formOpen ? "Скрыть форму" : "Добавить экзамен"}</button>
+            
             <button className="btn primary sm" disabled={mainPublishing || !onPublish} onClick={publishMain}>{mainPublishing ? "Публикую…" : "📢 Опубликовать"}</button>
           </div>
         </div>
+        <div style={{display:"flex",alignItems:"center",gap:10,flexWrap:"wrap",margin:"12px 0"}}>
+          <button type="button" className="btn primary" onClick={()=>{if(!orderOpen)setOrder(o=>({...o,groupId:calendarMode==="group"?calendarEntityId:""}));setOrderOpen(v=>!v);}}><Download size={16}/> Скачать расписание в Word</button>
+          <span className="muted">Из рабочего расписания · публикация не требуется</span>
+        </div>
+        {orderOpen && <div className="bulk-panel" style={{marginBottom:14,padding:16}}>
+          <h3>Расписание экзаменов и консультаций по группам</h3>
+          <p className="muted">Формируется Word (.doc) в виде, близком к печатному образцу: отдельные блоки по группам, колонки «Консультация» и «Экзамен». Если консультации не внесены отдельными записями, их колонки останутся пустыми.</p>
+          <div className="retake-form-grid attestation-form-grid">
+            <label>Группа<SearchableSelect value={order.groupId} onChange={v=>setOrder(o=>({...o,groupId:v}))} options={[{value:"",label:"Все группы"},...groups.map(g=>({value:g.id,label:g.name}))]} placeholder="Все группы"/></label>
+            <label>С даты<input type="date" value={order.from} onChange={e=>setOrder(o=>({...o,from:e.target.value}))}/></label>
+            <label>По дату<input type="date" value={order.to} onChange={e=>setOrder(o=>({...o,to:e.target.value}))}/></label>
+            <label>Форма обучения<input value={order.studyForm} onChange={e=>setOrder(o=>({...o,studyForm:e.target.value}))} placeholder="очной формы обучения"/></label>
+            <label>Строка специальности<input value={order.program} onChange={e=>setOrder(o=>({...o,program:e.target.value}))} placeholder="специальности ..."/></label>
+            <label>Должность согласующего<input value={order.approverTitle} onChange={e=>setOrder(o=>({...o,approverTitle:e.target.value}))} placeholder="Директор КТМУ"/></label>
+            <label>ФИО согласующего<input value={order.approverName} onChange={e=>setOrder(o=>({...o,approverName:e.target.value}))} placeholder="ФИО"/></label>
+          </div>
+          <div className="schedule-toolbar" style={{marginTop:12}}><button type="button" className="btn primary sm" disabled={!orderValid} onClick={downloadOrder}><Download size={14}/> Скачать Word</button><button type="button" className="btn ghost sm" onClick={()=>setOrderOpen(false)}>Закрыть</button><span className="muted">Записей: {orderRows.length}</span></div>
+          {!orderValid && <p className="muted">Нет экзаменов или консультаций за выбранный период либо неверно указан диапазон дат.</p>}
+        </div>}
         {mainPublishMessage && <div className="notice" style={{marginBottom:10}}>{mainPublishMessage}</div>}
 
         {formOpen && <div ref={examFormPanelRef} className="bulk-panel attestation-form-panel">
