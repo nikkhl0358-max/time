@@ -3419,7 +3419,10 @@ def public_room_availability():
         except (TypeError, ValueError):
             period_bounds = None
     for row in project.get("interimAssessments") or []:
-        if not isinstance(row, dict) or row.get("date") != date_str or not row.get("roomId"):
+        if not isinstance(row, dict) or row.get("date") != date_str :
+            continue
+        assessment_rooms = {str(rid) for rid in [*(row.get("roomIds") or []), row.get("roomId")] if rid}
+        if not assessment_rooms:
             continue
         start_text = str(row.get("startTime") or "")
         start_match = re.fullmatch(r"(\d{1,2}):(\d{2})", start_text)
@@ -3429,7 +3432,7 @@ def public_room_availability():
         else:
             occupies_period = int(row.get("period") or 0) == period
         if occupies_period:
-            add({str(row.get("roomId"))}, row, row.get("teacherIds") or row.get("teacherId"), "Промежуточная аттестация")
+            add(assessment_rooms, row, row.get("teacherIds") or row.get("teacherId"), "Промежуточная аттестация")
     result = [{"id": str(r.get("id")), "name": r.get("name", ""), "busy": bool(occupied.get(str(r.get("id")))), "lessons": occupied.get(str(r.get("id")), [])}
               for r in rooms if isinstance(r, dict)]
     return jsonify({"date": date_str, "period": period, "rooms": result, "publication": marker})
