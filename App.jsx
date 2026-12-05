@@ -11285,6 +11285,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
   const selectScheduleViewId = (id) => {
     const next = String(id || "");
     setViewId(next);
+    if(viewKind==="group"){setWeekScope("week");setScheduleWeek(Math.max(1,Math.min(totalWeeksInSchedule||1,currentWeekGuess||1)));}
     if (viewKind === "group" && typeof onRouteGroupChange === "function") onRouteGroupChange(next);
   };
   const openGroupFromTeacherCard = (groupId) => {
@@ -11294,6 +11295,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
     setInspecting(null);
     setViewKind("group");
     setViewId(next);
+    setWeekScope("week");setScheduleWeek(Math.max(1,Math.min(totalWeeksInSchedule||1,currentWeekGuess||1)));
     if (typeof onRouteGroupChange === "function") onRouteGroupChange(next);
   };
   const openTeacherFromGroupCard = (teacherId) => {
@@ -11467,7 +11469,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
     };
   }, [pending?.day, pending?.period, pending?.groupId]);
   const currentWeekGuess = data.config.semesterStart ? weekNumberOf(data.config.semesterStart, todayISO()) : 1;
-  const [weekScope, setWeekScope] = useState("all");
+  const [weekScope, setWeekScope] = useState("week");
   const [scheduleWeek, setScheduleWeek] = useState(Math.max(1, Math.min(totalWeeksInSchedule || 1, currentWeekGuess || 1)));
   useEffect(() => {
     if (!pending) return;
@@ -17331,7 +17333,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
     const sourceRowsForCarry = ids.map((sid)=>scheduleInstById.get(String(sid))).filter(Boolean);
     const transferMetaForCarry = transferBoundaryForIds(ids);
     const transferReschedule = !!transferMetaForCarry || sourceRowsForCarry.some((row)=>!!row?.transferNeedsReschedule);
-    if (!transferReschedule && srcWeek >= Number(currentWeekGuess || 1)) return {ok:false, reason:"Обычный долг можно переносить только с прошедшей недели"};
+    if (!Number.isInteger(srcWeek)||!Number.isInteger(dstWeek)||dstWeek<=srcWeek) return {ok:false,reason:"Выберите более позднюю неделю"};
     if (dstWeek < Number(currentWeekGuess || 1) || dstWeek > Number(totalWeeksInSchedule || 0)) return {ok:false, reason:"Новая неделя должна быть текущей или будущей"};
     if (transferReschedule && dstWeek <= srcWeek) return {ok:false, reason:"Переданную пару переносите на более позднюю неделю"};
     if (transferMetaForCarry?.effectiveFrom) {
@@ -17347,6 +17349,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
     const unplacedAdd = [];
     const unplacedRemove = [];
     const nowKey = Date.now().toString(36);
+    const graphDeltas=new Map();
     let changed = 0;
 
     const retargetTransferredCarry = (row) => {
@@ -17393,6 +17396,11 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
 
       const carryId = `${raw.instId}__CARRY_${srcWeek}_TO_${dstWeek}_${nowKey}_${changed}`;
       const carryBase = transferReschedule ? retargetTransferredCarry(raw) : raw;
+      if(!transferReschedule){
+        const loadIds=[...new Set([raw.loadId,...(raw.streamParticipants||[]).map(x=>x.loadId)].filter(Boolean).map(String))];
+        if(!loadIds.length)return {ok:false,reason:"Не найдена строка нагрузки для переноса в графике"};
+        for(const id of loadIds)graphDeltas.set(id,(graphDeltas.get(id)||0)+(raw.halfPair?0.5:1));
+      }
       const carry = {
         ...carryBase,
         instId: carryId,
@@ -17425,6 +17433,11 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
     }
 
     if (!changed) return {ok:false, reason:"Не найден неразмещённый долг выбранной недели"};
+    if(graphDeltas.size){
+      if(typeof setGraphLoads!=="function")return {ok:false,reason:"Редактор графиков недоступен"};
+      for(const [id,units] of graphDeltas){const load=(data.loads||[]).find(l=>String(l.id)===id);if(!load||Number(load.weeklyPairs?.[srcWeek]||0)<units)return {ok:false,reason:"В исходной неделе графика недостаточно часов для переноса"};}
+      setGraphLoads(old=>old.map(load=>{const units=graphDeltas.get(String(load.id));if(!units)return load;const wp={...load.weeklyPairs};wp[srcWeek]=Number(wp[srcWeek]||0)-units;if(wp[srcWeek]===0)delete wp[srcWeek];wp[dstWeek]=Number(wp[dstWeek]||0)+units;return {...load,weeklyPairs:wp,weekPattern:"perWeek",graphMode:"manual",customWeeks:[]};}));
+    }
 
     const removedIds = ids.filter((sid)=>!instances.some((x)=>String(x.instId)===sid));
     const nextUnplaced = [...new Set([
@@ -17717,6 +17730,8 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
     // намеренно оставляет физический кабинет пустым. Проверки группы/преподавателя
     // остаются ниже через hard overlap / ручные предупреждения; проверку комнаты
     // для этого единственного режима пропускаем.
+    const examConflict=assessmentPlacementConflict(data,selectedInst,day,period,[effectiveRoomId]);
+    if(examConflict)return examConflict;
     const forceManualOverlap = !!manualMode || !!options.restorePast;
     const hardParticipantConflict = rejectHardParticipantOverlap(selectedInst, Number(day), Number(period), assignmentBefore, instances);
     if (hardParticipantConflict && !forceManualOverlap) return hardParticipantConflict;
@@ -18085,6 +18100,8 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
   };
 
   const manualCanPlace = (assignmentMap, instancesList, instId, day, period, roomId, extraRoomId = null, proposedHalf = undefined) => {
+    const examConflict=assessmentPlacementConflict(data,(instancesList||[]).find(i=>i.instId===instId),day,period,[roomId,extraRoomId]);
+    if(examConflict)return examConflict;
     const base = canPlace(assignmentMap, instancesList, data.rooms, instId, day, period, roomId, extraRoomId, proposedHalf, data.config, false, data);
     if (base.ok) return base;
     const target = (instancesList || []).find((i) => i.instId === instId);
@@ -19378,6 +19395,8 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
     const effectiveExtra = extraRoomId ?? sched.assignment[instId]?.extraRoomId ?? null;
     const rawInst = sched.instances.find((i) => i.instId === instId);
     const inst = enrichScheduleInstance(rawInst);
+    const examConflict=assessmentPlacementConflict(data,inst,day,period,[roomId,effectiveExtra],weeklyPlanningMode?scheduleWeek:0);
+    if(examConflict){setManualError(examConflict.reason);return examConflict;}
     // v1461/v1488: закреплённая аудитория — приоритет автоматики, но не запрет ручного режима.
     const forceManualOverlap = !!manualMode;
     // v1825: ручной drag/drop не должен перед каждым движением обогащать ВСЕ
@@ -20058,6 +20077,8 @@ ${[...new Set(forceReasons)].join("\n")}
     // исходные allowedRoomIds/roomType и выдавал ложный жёсткий запрет.
     const validationMerged = applyManualRoomOverrideToInst(enrichScheduleInstance(merged), options);
     const validationInstances = [...placeInstances.filter((x)=>!idSet.has(String(x.instId))), validationMerged];
+    const examConflict=assessmentPlacementConflict(data,validationMerged,day,period,[roomId,extraRoomId],weeklyPlanningMode?scheduleWeek:0);
+    if(examConflict){setManualError(examConflict.reason);return examConflict;}
     // v1883: grouped cards from «Не размещено» follow the same hard rule as
     // ordinary drag/drop: the same group/subgroup cannot occupy one slot twice.
     // Manual mode may still soften teacher/room rules, but never participant occupancy.
@@ -22329,18 +22350,18 @@ th{background:#1E3A5F;color:#ffffff;}
                       const week=pastWeeks.includes(Number(scheduleWeek)) ? Number(scheduleWeek) : pastWeeks[pastWeeks.length-1];
                       setRestorePastUnplaced({instId:inst.instId,instIds:[...ids],week,day:activeDayIndices[0]||0,period:0,roomId:""});
                     }}>↩ Вернуть в прошедшую неделю</button>}
-                    {weeks.some((w)=>Number(w)<Number(currentWeekGuess||1)) && <button className="btn small" onClick={(e)=>{
+                    {weeks.some(w=>Number(w)<Number(totalWeeksInSchedule)) && <button className="btn small" onClick={(e)=>{
                       e.preventDefault();e.stopPropagation();setManualError("");
-                      const pastWeeks=weeks.filter((w)=>Number(w)<Number(currentWeekGuess||1));
+                      const pastWeeks=weeks.filter(w=>Number(w)<Number(totalWeeksInSchedule));
                       const defaultPast=String(Math.max(...pastWeeks.map(Number)));
-                      const src=window.prompt(`Какую прошедшую неделю перенести? Доступно: ${pastWeeks.join(", ")}`,defaultPast);
+                      const src=window.prompt(`С какой недели перенести неразмещённое занятие? Доступно: ${pastWeeks.join(", ")}`,defaultPast);
                       if(src===null)return;
-                      const dst=window.prompt(`На какую неделю перенести долг? Можно ${currentWeekGuess}–${totalWeeksInSchedule}.`,String(currentWeekGuess));
+                      const dst=window.prompt(`На какую более позднюю неделю перенести занятие и график?`,String(Math.max(Number(currentWeekGuess),Number(src)+1)));
                       if(dst===null)return;
                       const res=carryPastUnplacedWeek(ids,Number(src),Number(dst));
                       if(!res.ok)setManualError(res.reason||"Не удалось перенести долг");
-                      else setOpenedUnplacedId("");
-                    }}>↪ Перенести долг на другую неделю</button>}
+                      else {setOpenedUnplacedId("");setWeekScope("week");setScheduleWeek(Number(dst));setManualError("✓ Занятие перенесено вместе с часами графика. Выберите свободное место на новой неделе.");}
+                    }}>↪ Перенести на другую неделю (с графиком)</button>}
                     {transferMeta && weeks.length>0 && <button className="btn small primary" onClick={(e)=>{
                       e.preventDefault();e.stopPropagation();setManualError("");
                       const logicalIds=fullUnplacedBlockIds(ids);
@@ -25590,11 +25611,11 @@ function findDateConflicts(data, { date, period, groupId, teacherId, roomId, exc
     if (period != null) {
       const periodLabel = groupId
         ? periodTimeForGroupDay(data, groupId, weekdayOf(date), period, date)
-        : (data.config?.periodTimes || [])[period];
+        : periodTimeForDate(data.config,period,date);
       const periodRange = parsePeriodClockRange(periodLabel || "");
       const examStart = assessmentStartMinutes(a2, data.config);
       const overlapsPeriod = periodRange && examStart != null
-        ? examStart >= periodRange.start && examStart < periodRange.end
+        ? assessmentOverlapsRange(a2,data.config,periodRange)
         : Number(a2.period) === Number(period);
       if (!overlapsPeriod) continue;
     }
@@ -26404,36 +26425,22 @@ function assessmentGridPeriod(row,config,times) {
   return (slots.find(x=>start<x.range.start) || slots[slots.length-1])?.i ?? 0;
 }
 function AssessmentGridEditor({entry,data,onSave,onClose}) {
+  const byId = (rows,id) => (rows||[]).find(x=>String(x.id)===String(id));
   const {groups,subjects,teachers,rooms} = data;
   const start = assessmentStartMinutes(entry,data.config);
-  const [draft,setDraft] = useState(()=>({...entry,groupIds:assessmentGroupIds(entry),teacherIds:assessmentTeacherIds(entry),roomIds:assessmentRoomIds(entry),groupSubgroups:{...entry.groupSubgroups},commissionTeacherIds:[...(entry.commissionTeacherIds||[])],startTime:start==null?"":`${String(Math.floor(start/60)).padStart(2,"0")}:${String(start%60).padStart(2,"0")}`}));
+  const [draft,setDraft] = useState(()=>({...entry,groupIds:assessmentGroupIds(entry),teacherIds:assessmentTeacherIds(entry),roomIds:assessmentRoomIds(entry),groupSubgroups:{...entry.groupSubgroups},commissionTeacherIds:[...(entry.commissionTeacherIds||[])],durationMinutes:assessmentDuration(entry,data.config),startTime:start==null?"":`${String(Math.floor(start/60)).padStart(2,"0")}:${String(start%60).padStart(2,"0")}`}));
   const [busy,setBusy] = useState(false);
   const [error,setError] = useState("");
   const [commission,setCommission] = useState(false);
   const ids = field=>[...new Set((draft[field]||[]).filter(Boolean).map(String))];
   const groupIds=ids("groupIds"),teacherIds=ids("teacherIds"),roomIds=ids("roomIds");
   const participantIds=[...new Set([...teacherIds,...ids("commissionTeacherIds")])];
-  const validTime=/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(draft.startTime||"");
+  const validTime=validAssessmentTime(draft);
   const valid=groupIds.length && teacherIds.length && draft.subjectId && draft.date && validTime;
   const update=(field,value)=>setDraft(d=>({...d,[field]:value}));
   const pick=(field,i,value)=>setDraft(d=>{const a=[...(d[field]||[])];a[i]=value;return {...d,[field]:a};});
   const select=(label,field,i,rows)=><label key={`${field}_${i}`}>{label}<SearchableSelect value={draft[field]?.[i]||""} onChange={v=>pick(field,i,v)} options={[{value:"",label:"Не выбрано"},...rows.filter(x=>String(x.id)!==String(draft[field]?.[1-i]||"")).map(x=>({value:x.id,label:x.name}))]} placeholder="Выберите…"/></label>;
-  const warnings=useMemo(()=>{
-    if (!valid) return [];
-    const result=[];const minutes=assessmentMinutes(draft.startTime);
-    const check=(labels,args)=>labels.forEach((label,period)=>{const r=parsePeriodClockRange(label);if(r&&minutes>=r.start&&minutes<r.end)result.push(...findDateConflicts(data,{date:draft.date,period,...args,includeAssessments:false}));});
-    for(const id of groupIds)check(groupPeriodTimesForDay(data,id,weekdayOf(draft.date),draft.date),{groupId:id,assessmentSubgroupNumber:assessmentSubgroup(draft,id)});
-    const times=Array.from({length:data.config.periodsPerDay},(_,i)=>periodTimeForDate(data.config,i,draft.date));
-    for(const id of teacherIds.concat(ids("commissionTeacherIds")))check(times,{teacherId:id});
-    for(const id of roomIds)check(times,{roomId:id});
-    for(const other of data.interimAssessments||[]){
-      if(other.id===entry.id||other.date!==draft.date)continue;
-      const st=assessmentStartMinutes(other,data.config), en=other.endTime?assessmentMinutes(other.endTime):null;
-      if(st!==minutes&&!(st!=null&&en!=null&&minutes>=st&&minutes<en))continue;
-      if(groupIds.some(id=>assessmentGroupIds(other).includes(id)&&subgroupOverlap(assessmentSubgroup(draft,id),assessmentSubgroup(other,id)))||roomIds.some(id=>assessmentRoomIds(other).includes(id))||participantIds.some(id=>[...assessmentTeacherIds(other),...(other.commissionTeacherIds||[]).map(String)].includes(id)))result.push(`Совпадает с аттестацией: ${byId(subjects,other.subjectId)?.name||other.kind}`);
-    }
-    return [...new Set(result)];
-  },[draft,data,entry.id]);
+  const warnings=useMemo(()=>valid?assessmentConflicts(data,{...draft,groupId:groupIds[0],groupIds,teacherId:teacherIds[0],teacherIds,roomId:roomIds[0],roomIds},entry.id):[],[draft,data,entry.id]);
   const commit=async(remove=false)=>{
     if(busy||!onSave)return;
     if(remove&&!window.confirm("Удалить это назначение аттестации?"))return;
@@ -26442,7 +26449,7 @@ function AssessmentGridEditor({entry,data,onSave,onClose}) {
     try{
       const next={...draft,groupId:groupIds[0],groupIds,teacherId:teacherIds[0],teacherIds,roomId:roomIds[0]||"",roomIds,groupSubgroups:Object.fromEntries(groupIds.map(id=>[id,assessmentSubgroup(draft,id)])),commissionTeacherIds:ids("commissionTeacherIds").filter(id=>!teacherIds.includes(id))};
       // Do not retain obsolete lesson-period or duration when the free start is changed.
-      if(assessmentMinutes(next.startTime)!==start){delete next.period;delete next.endTime;}
+      delete next.period; next.durationMinutes=Number(draft.durationMinutes); next.endTime=assessmentClock(assessmentMinutes(next.startTime)+next.durationMinutes);
       await onSave(entry,remove?null:next);onClose();
     }catch(e){setError(e?.message||"Не удалось сохранить аттестацию");setBusy(false);}
   };
@@ -26450,6 +26457,8 @@ function AssessmentGridEditor({entry,data,onSave,onClose}) {
   return <Modal title="Редактирование аттестации" onClose={()=>{if(!busy)onClose();}} modalClass="schedule-event-modal"><div className="attestation-form-panel"><div className="retake-form-grid attestation-form-grid">
     <label>Дата<input type="date" value={draft.date||""} onChange={e=>update("date",e.target.value)}/></label>
     <label>Начало<input type="time" value={draft.startTime||""} onChange={e=>update("startTime",e.target.value)}/></label>
+    <label>Продолжительность, мин<input type="number" min="30" max="1440" step="1" value={draft.durationMinutes} onChange={e=>update("durationMinutes",e.target.value)}/></label>
+    {!validTime&&<small>Минимум 30 минут; окончание в пределах даты.</small>}
     <label>Форма<select value={draft.kind||""} onChange={e=>update("kind",e.target.value)}>{types.map(x=><option key={x}>{x}</option>)}</select></label>
     <label>Дисциплина<SearchableSelect value={draft.subjectId||""} onChange={v=>update("subjectId",v)} options={subjects.map(x=>({value:x.id,label:x.name}))}/></label>
     {[0,1].map(i=>select(`Группа ${i+1}`,"groupIds",i,groups))}
@@ -26463,17 +26472,64 @@ function AssessmentGridEditor({entry,data,onSave,onClose}) {
   <div className="modal-actions"><button className="btn ghost" disabled={busy} onClick={()=>commit(true)}>Удалить</button><button className="btn ghost" disabled={busy} onClick={onClose}>Отмена</button><button className="btn primary" disabled={busy||!valid||warnings.length>0} onClick={()=>commit()}>{busy?"Сохраняю…":"Сохранить"}</button></div></div></Modal>;
 }
 function assessmentMinutes(value) {
-  const m = String(value || "").match(/^(\d{1,2}):(\d{2})$/);
-  return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+  const m=String(value||"").match(/^(\d{1,2}):(\d{2})$/);
+  if(!m || Number(m[2])>59 || Number(m[1])>24 || (Number(m[1])===24 && Number(m[2])!==0))return null;
+  return Number(m[1])*60+Number(m[2]);
 }
-function assessmentInterval(entry, config) {
-  if (entry.startTime && entry.endTime) return [assessmentMinutes(entry.startTime), assessmentMinutes(entry.endTime)];
-  const slot = String(config?.periodTimes?.[Number(entry.period)] || "").match(/(\d{1,2}:\d{2})\s*[–—-]\s*(\d{1,2}:\d{2})/);
-  return slot ? [assessmentMinutes(slot[1]), assessmentMinutes(slot[2])] : [null, null];
+function assessmentClock(n){return `${String(Math.floor(n/60)).padStart(2,"0")}:${String(n%60).padStart(2,"0")}`;}
+function assessmentInterval(entry,config){
+  const slot=parsePeriodClockRange(config?.periodTimes?.[Number(entry?.period)]||"");
+  const start=assessmentMinutes(entry?.startTime)??slot?.start??null;
+  if(start==null)return [null,null];
+  const explicit=Number(entry?.durationMinutes);
+  const end=assessmentMinutes(entry?.endTime)??(!entry?.startTime?slot?.end:null);
+  const duration=explicit>=30?explicit:Math.max(30,(end??start+30)-start);
+  return [start,Math.min(1440,start+duration)];
 }
-function assessmentTimeLabel(entry, config) {
-  if (entry.startTime) return entry.startTime;
-  return entry.period != null ? (config?.periodTimes?.[Number(entry.period)] || `${Number(entry.period) + 1} пара`) : "—";
+function assessmentDuration(entry,config){const [a,b]=assessmentInterval(entry,config);return a==null?30:Math.max(30,b-a);}
+function validAssessmentTime(entry){const start=assessmentMinutes(entry.startTime),d=Number(entry.durationMinutes);return start!=null&&Number.isInteger(d)&&d>=30&&start+d<=1440;}
+function assessmentTimeLabel(entry,config){const [a,b]=assessmentInterval(entry,config);return a==null?"—":`${assessmentClock(a)}–${assessmentClock(b)}`;}
+function assessmentOverlapsRange(entry,config,range){return !!range&&assessmentIntervalsOverlap(assessmentInterval(entry,config),[range.start,range.end]);}
+function assessmentConflicts(data,entry,excludeId){
+  const groups=assessmentGroupIds(entry), rooms=assessmentRoomIds(entry), teachers=[...assessmentTeacherIds(entry),...(entry.commissionTeacherIds||[]).map(String)];
+  const warnings=[];
+  const interval=assessmentInterval(entry,data.config), date=entry.date;
+  const match=(inst,a,teacherIds,roomIds)=>{
+    const groupMatch=groups.some(g=>belongsToGroup(inst,g)&&normalizedParticipantSubgroups(data,inst,g).some(sg=>subgroupOverlap(sg,assessmentSubgroup(entry,g))));
+    const teacherMatch=teacherIds.some(t=>teachers.includes(String(t)));
+    const roomMatch=roomIds.some(r=>rooms.some(id=>roomIdsEquivalent(data.rooms,id,r)));
+    if(!groupMatch&&!teacherMatch&&!roomMatch)return;
+    const gids=streamGroups(inst);
+    const ranges=(gids.length?gids:[inst.groupId]).map(g=>parsePeriodClockRange(g?periodTimeForGroupDay(data,g,weekdayOf(date),a.period,date):periodTimeForDate(data.config,a.period,date)));
+    if(ranges.some(r=>r&&assessmentIntervalsOverlap(interval,[r.start,r.end])))warnings.push(`Пересечение с занятием: ${data.subjects.find(x=>String(x.id)===String(inst.subjectId))?.name||"занятие"}`);
+  };
+  for(const o of scheduleOccurrences(data,date,date))match(o.inst,o.a,[o.teacherId,...instanceTeacherIds(o.inst)],o.inst.format==="remote"?[]:assignmentRoomIds(o.a));
+  for(const r of data.retakes||[])if(r.date===date)match(r,r,[r.teacherId],[r.roomId]);
+  for(const other of data.interimAssessments||[]){
+    if(other.id===excludeId||other.date!==date||!assessmentIntervalsOverlap(interval,assessmentInterval(other,data.config)))continue;
+    if(groups.some(g=>assessmentGroupIds(other).includes(g)&&subgroupOverlap(assessmentSubgroup(entry,g),assessmentSubgroup(other,g)))||rooms.some(r=>assessmentRoomIds(other).some(id=>roomIdsEquivalent(data.rooms,r,id)))||teachers.some(t=>[...assessmentTeacherIds(other),...(other.commissionTeacherIds||[]).map(String)].includes(t)))warnings.push(`Пересечение с аттестацией: ${data.subjects.find(x=>String(x.id)===String(other.subjectId))?.name||other.kind}`);
+  }
+  for(let period=0;period<Number(data.config.periodsPerDay||0);period++){
+    const range=parsePeriodClockRange(periodTimeForDate(data.config,period,date));
+    if(range&&assessmentIntervalsOverlap(interval,[range.start,range.end]))for(const roomId of rooms)if(isRoomOnPractice(data,roomId,date,period))warnings.push("Аудитория занята практикой");
+  }
+  for(const g of groups)if(isGroupOnPractice(data,g,date))warnings.push("У группы практика");
+  return [...new Set(warnings)];
+}
+function assessmentPlacementConflict(data,inst,day,period,roomIds,weekOverride=0){
+  if(!inst||!data?.config?.semesterStart)return null;
+  const rooms=(roomIds||[]).filter(Boolean), groups=streamGroups(inst), teachers=instanceTeacherIds(inst).map(String);
+  for(const exam of data.interimAssessments||[]){
+    const date=exam.date;
+    if(!date||weekdayOf(date)!==Number(day)||!instanceAppliesToDate(data.config,inst,date)||(weekOverride&&weekNumberOf(data.config.semesterStart,date)!==Number(weekOverride)))continue;
+    const groupMatch=groups.some(g=>assessmentGroupIds(exam).includes(String(g))&&normalizedParticipantSubgroups(data,inst,g).some(sg=>subgroupOverlap(sg,assessmentSubgroup(exam,g))));
+    const teacherMatch=teachers.some(t=>[...assessmentTeacherIds(exam),...(exam.commissionTeacherIds||[]).map(String)].includes(t));
+    const roomMatch=rooms.some(r=>assessmentRoomIds(exam).some(id=>roomIdsEquivalent(data.rooms,r,id)));
+    if(!groupMatch&&!teacherMatch&&!roomMatch)continue;
+    const ranges=(groups.length?groups:[null]).map(g=>parsePeriodClockRange(g?periodTimeForGroupDay(data,g,day,period,date):periodTimeForDate(data.config,period,date)));
+    if(ranges.some(r=>assessmentOverlapsRange(exam,data.config,r)))return {ok:false,reason:`Нельзя поставить: ${formatDateDM(date)} ${assessmentTimeLabel(exam,data.config)} — промежуточная аттестация (${roomMatch?"аудитория занята":groupMatch?"группа занята":"преподаватель занят"})`};
+  }
+  return null;
 }
 function assessmentGroupIds(entry) {
   return [...new Set([...(Array.isArray(entry?.groupIds) ? entry.groupIds : []), entry?.groupId].filter(Boolean).map(String))];
@@ -26697,7 +26753,7 @@ function AttestationPanel({ data, set, onPublish, onSaveAssessment }) {
   const attestationTypes = (data.attestationTypes && data.attestationTypes.length ? data.attestationTypes : ["зачёт", "экзамен", "курсовая работа", "дифф. зачёт"]);
   const [newAttestationType, setNewAttestationType] = useState("");
   const initialKind = attestationTypes.includes("экзамен") ? "экзамен" : (attestationTypes[0] || "экзамен");
-  const [form, setForm] = useState({ groupIds: ["", ""], subjectId: "", teacherIds: ["", ""], commissionTeacherIds: [], groupSubgroups: {}, roomIds: ["", ""], date: todayISO(), startTime: "09:00", kind: initialKind, note: "" });
+  const [form, setForm] = useState({ groupIds: ["", ""], subjectId: "", teacherIds: ["", ""], commissionTeacherIds: [], groupSubgroups: {}, roomIds: ["", ""], date: todayISO(), startTime: "09:00", durationMinutes:30, kind: initialKind, note: "" });
 
   const [debtSession, setDebtSession] = useState("winter");
   const [debtFormOpen, setDebtFormOpen] = useState(false);
@@ -26737,45 +26793,8 @@ function AttestationPanel({ data, set, onPublish, onSaveAssessment }) {
   const selectedGroupIds = [...new Set((form.groupIds || []).filter(Boolean).map(String))].slice(0, 2);
   const selectedTeacherIds = [...new Set((form.teacherIds || []).filter(Boolean).map(String))].slice(0, 2);
   const selectedRoomIds = [...new Set((form.roomIds || []).filter(Boolean).map(String))].slice(0, 2);
-  const validTime = assessmentMinutes(form.startTime) != null && assessmentMinutes(form.startTime) < 1440;
-  const formConflicts = (() => {
-    if (!selectedGroupIds.length || !form.date || !validTime) return [];
-    const start = assessmentMinutes(form.startTime);
-    const participantIds = [...new Set([...selectedTeacherIds, ...(form.commissionTeacherIds || []).map(String)].filter(Boolean))];
-    const occupiedPeriodSet = new Set();
-    const collectPeriods = (labels) => (labels || []).forEach((label, period) => {
-      const range = parsePeriodClockRange(label);
-      if (range && start >= range.start && start < range.end) occupiedPeriodSet.add(period);
-    });
-    collectPeriods(data.config.periodTimes || []);
-    for (const groupId of selectedGroupIds) collectPeriods(groupPeriodTimesForDay(data, groupId, weekdayOf(form.date), form.date));
-    const warnings = [];
-    for (const period of occupiedPeriodSet) {
-      for (const groupId of selectedGroupIds) {
-        warnings.push(...findDateConflicts(data, { date: form.date, period, groupId, assessmentSubgroupNumber: assessmentSubgroup(form, groupId), includeAssessments: false }));
-      }
-      for (const roomId of selectedRoomIds) warnings.push(...findDateConflicts(data, { date: form.date, period, roomId, includeAssessments: false }));
-      for (const teacherId of participantIds) {
-        warnings.push(...findDateConflicts(data, { date: form.date, period, teacherId, includeAssessments: false }));
-      }
-    }
-    for (const previous of (data.interimAssessments || [])) {
-      if (String(previous.date || "") !== String(form.date || "")) continue;
-      const previousStart = assessmentStartMinutes(previous, data.config);
-      const previousInterval = assessmentInterval(previous, data.config);
-      const sameStart = previousStart != null && previousStart === start;
-      const withinOldInterval = previous.endTime && previousInterval[0] != null && previousInterval[1] != null && start >= previousInterval[0] && start < previousInterval[1];
-      if (!sameStart && !withinOldInterval) continue;
-      const previousGroups = assessmentGroupIds(previous);
-      const previousParticipants = [...assessmentTeacherIds(previous), ...(previous.commissionTeacherIds || []).map(String)];
-      const groupOverlap = selectedGroupIds.some((id) => previousGroups.includes(id) && subgroupOverlap(assessmentSubgroup(form,id), assessmentSubgroup(previous,id)));
-      const teacherOverlap = participantIds.some((id) => previousParticipants.includes(id));
-      if (groupOverlap || teacherOverlap || selectedRoomIds.some(id => assessmentRoomIds(previous).includes(id))) {
-        warnings.push(`совпадает время аттестации — ${byId(subjects, previous.subjectId)?.name || "другая дисциплина"}`);
-      }
-    }
-    return [...new Set(warnings)];
-  })();
+  const validTime = validAssessmentTime(form);
+  const formConflicts = useMemo(()=>validTime&&form.date&&selectedGroupIds.length?assessmentConflicts(data,form):[],[data,form]);
 
   const setParticipantAt = (field, index, value) => setForm((f) => {
     const next = [...(f[field] || [])];
@@ -26787,7 +26806,7 @@ function AttestationPanel({ data, set, onPublish, onSaveAssessment }) {
   const addEntry = () => {
     if (!selectedGroupIds.length || !form.subjectId || !selectedTeacherIds.length || !form.date || !validTime || formConflicts.length) return;
     const entry = {
-      id: uid(), academicYear: year, ...form,
+      id: uid(), academicYear: year, ...form, durationMinutes:Number(form.durationMinutes), endTime:assessmentClock(assessmentMinutes(form.startTime)+Number(form.durationMinutes)),
       groupId: selectedGroupIds[0], groupIds: selectedGroupIds,
       groupSubgroups: Object.fromEntries(selectedGroupIds.map(id => [id, assessmentSubgroup(form,id)])),
       roomId: selectedRoomIds[0] || "", roomIds: selectedRoomIds,
@@ -26795,7 +26814,7 @@ function AttestationPanel({ data, set, onPublish, onSaveAssessment }) {
       commissionTeacherIds: [...new Set((form.commissionTeacherIds || []).filter(Boolean).map(String))],
     };
     set("interimAssessments")([...(data.interimAssessments || []), entry]);
-    setForm((f) => ({ groupIds: ["", ""], subjectId: "", teacherIds: ["", ""], commissionTeacherIds: [], groupSubgroups: {}, roomIds: ["", ""], date: f.date, startTime: f.startTime, kind: f.kind, note: "" }));
+    setForm((f) => ({ groupIds: ["", ""], subjectId: "", teacherIds: ["", ""], commissionTeacherIds: [], groupSubgroups: {}, roomIds: ["", ""], date: f.date, startTime: f.startTime, durationMinutes:f.durationMinutes, kind: f.kind, note: "" }));
     setCommissionOpen(false);
     setFormOpen(false);
   };
@@ -26959,6 +26978,7 @@ function AttestationPanel({ data, set, onPublish, onSaveAssessment }) {
           <div className="retake-form-grid attestation-form-grid">
             <label>Дата<input aria-label="Дата экзамена" type="date" value={form.date} onChange={(e)=>setForm((f)=>({...f,date:e.target.value}))} /></label>
             <label>Начало<input aria-label="Время начала" type="time" step="60" value={form.startTime} onChange={(e)=>setForm((f)=>({...f,startTime:e.target.value}))} /></label>
+            <label>Продолжительность, мин<input type="number" min="30" max="1440" step="1" value={form.durationMinutes} onChange={e=>setForm(f=>({...f,durationMinutes:e.target.value}))}/></label>
             <label>Группа 1<SearchableSelect value={form.groupIds?.[0] || ""} onChange={(v)=>setParticipantAt("groupIds",0,v)} options={groups.map((g)=>({value:g.id,label:g.name}))} placeholder="Группа…" /></label>
             <label>Группа 2<SearchableSelect value={form.groupIds?.[1] || ""} onChange={(v)=>setParticipantAt("groupIds",1,v)} options={[{value:"",label:"Не выбрана"},...groups.map((g)=>({value:g.id,label:g.name}))]} placeholder="Дополнительная группа (необязательно)" /></label>
             {selectedGroupIds.map(id => <label key={id}>Элемент группы: {byId(groups,id)?.name || id}<select value={assessmentSubgroup(form,id)} onChange={e=>setForm(f=>({...f,groupSubgroups:{...f.groupSubgroups,[id]:Number(e.target.value)}}))}><option value={0}>Вся группа</option>{Array.from({length:Math.max(1,Number(byId(groups,id)?.subgroupCount ?? data.config?.subgroupCount ?? 2)||1)},(_,i)=><option key={i+1} value={i+1}>Подгруппа {i+1}</option>)}</select></label>)}
@@ -26971,9 +26991,9 @@ function AttestationPanel({ data, set, onPublish, onSaveAssessment }) {
           </div>
           <div className="attestation-commission-line"><button className="btn ghost sm" type="button" onClick={()=>setCommissionOpen((v)=>!v)}><Users size={14}/> Комиссия отдельно {commissionNames.length ? `· выбрано ${commissionNames.length}` : "· не выбрана"}</button><small className="muted">Ведущие преподаватели не считаются членами комиссии автоматически.</small></div>
           {commissionOpen && <div className="bulk-panel attestation-commission-panel"><div className="config-label">Члены комиссии</div><div className="week-parity-grid">{teachers.filter((t)=>!selectedTeacherIds.includes(String(t.id))).map((t)=>{const selected=(form.commissionTeacherIds||[]).includes(t.id);return <button key={t.id} type="button" className={`week-chip ${selected?"selected odd":""}`} style={{width:"auto",padding:"0 10px"}} onClick={()=>toggleCommission(t.id)}>{t.name}</button>;})}</div></div>}
-          {!validTime && <p className="stream-confirm-text">⚠️ Укажите время начала экзамена.</p>}
+          {!validTime && <p className="stream-confirm-text">⚠️ Укажите время и продолжительность от 30 минут в пределах даты.</p>}
           {formConflicts.length>0 && <div className="notice" style={{marginTop:8}}>{formConflicts.map((c,i)=><div key={i}>⚠️ {c}</div>)}</div>}
-          <div className="attestation-form-actions"><small className="muted">Время начала задаётся свободно, не привязано к номерам пар. Продолжительность не задаётся.</small><div><button className="btn ghost sm" onClick={()=>{setFormOpen(false);setCommissionOpen(false);}}>Отмена</button> <button className="btn primary sm" onClick={addEntry} disabled={!selectedGroupIds.length || !form.subjectId || !selectedTeacherIds.length || !form.date || !validTime || formConflicts.length > 0}>Сохранить экзамен</button></div></div>
+          <div className="attestation-form-actions"><small className="muted">Время начала задаётся свободно, не привязано к номерам пар. Продолжительность — не менее 30 минут.</small><div><button className="btn ghost sm" onClick={()=>{setFormOpen(false);setCommissionOpen(false);}}>Отмена</button> <button className="btn primary sm" onClick={addEntry} disabled={!selectedGroupIds.length || !form.subjectId || !selectedTeacherIds.length || !form.date || !validTime || formConflicts.length > 0}>Сохранить экзамен</button></div></div>
         </div>}
 
         <div className="att-filter-bar">
@@ -27109,7 +27129,7 @@ function practiceRoomOptionsForSlots(data, practice, date, period) {
       const start = assessmentStartMinutes(a, data.config);
       for (const p of periods) {
         const range = parsePeriodClockRange(periodTimeForDate(data.config, p, date));
-        if (range && start != null ? start >= range.start && start < range.end : Number(a.period) === p) {
+        if (range && start != null ? assessmentOverlapsRange(a,data.config,range) : Number(a.period) === p) {
           for (const id of assessmentRoomIds(a)) mark(id, p, "аттестация");
         }
       }
@@ -28253,7 +28273,7 @@ function ReadOnlySchedule({ data, kind, initialViewId = "", initialSpecialtyRout
                       if (start == null) return Number.isFinite(Number(a.period)) ? [Number(a.period)] : [];
                       return (data.config.periodTimes || []).flatMap((label, period) => {
                         const range = parsePeriodClockRange(label);
-                        return range && start >= range.start && start < range.end ? [period] : [];
+                        return assessmentOverlapsRange(a,data.config,range) ? [period] : [];
                       });
                     });
                     const dayOccupiedPeriods = [
