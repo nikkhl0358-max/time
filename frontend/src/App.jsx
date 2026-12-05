@@ -617,7 +617,7 @@ function normalizePublicStoredData(raw) {
     config: normalizedPublicConfig(data.config),
     specialties: Array.isArray(data.specialties) ? data.specialties : [],
     groups: (data.groups || []).map((g) => ({ educationBase: "9", programSemesters: (g.educationBase || "9") === "11" ? 6 : 8, curriculumSemester: 1, subgroupCount: 2, profile: "", ...g })),
-    teachers: (data.teachers || []).map((t) => ({ profile: "", employmentType: "staff", ...t, preferredRoomIds: Array.isArray(t.preferredRoomIds) ? t.preferredRoomIds : [] })),
+    teachers: alphabeticalTeachers((data.teachers || []).map((t) => ({ profile: "", employmentType: "staff", ...t, preferredRoomIds: Array.isArray(t.preferredRoomIds) ? t.preferredRoomIds : [] }))),
     departments: Array.isArray(data.departments) ? data.departments : [],
     subjects: Array.isArray(data.subjects) ? data.subjects : [],
     lessonTypes: Array.isArray(data.lessonTypes) ? data.lessonTypes : [],
@@ -773,7 +773,7 @@ function normalizeStoredData(raw) {
       ...g,
       departmentId: undefined,
     })),
-    teachers: (data.teachers || []).map((t) => ({ profile: "", employmentType: "staff", ...t, preferredRoomIds: Array.isArray(t.preferredRoomIds) ? t.preferredRoomIds : [] })),
+    teachers: alphabeticalTeachers((data.teachers || []).map((t) => ({ profile: "", employmentType: "staff", ...t, preferredRoomIds: Array.isArray(t.preferredRoomIds) ? t.preferredRoomIds : [] }))),
     lessonTypes: (() => {
       const list = [...(data.lessonTypes || [])];
       const ensure = (name) => { if (!list.some((x) => String(x.name || "").trim().toLowerCase() === name.toLowerCase())) list.push({ id: uid(), name }); };
@@ -26424,6 +26424,32 @@ function assessmentGridPeriod(row,config,times) {
   // Free start time: between lessons, before first or after last. Display exact time on card.
   return (slots.find(x=>start<x.range.start) || slots[slots.length-1])?.i ?? 0;
 }
+// Shared alphabetical teacher ordering (never mutates stored arrays).
+function alphabeticalTeachers(rows) {
+  return [...(rows || [])].sort((a,b)=>{
+    const x=String(a.name||"").trim(), y=String(b.name||"").trim();
+    return Number(!x)-Number(!y) || x.localeCompare(y,"ru",{numeric:true,sensitivity:"base"}) || String(a.id).localeCompare(String(b.id));
+  });
+}
+function CommissionPicker({teachers, values, excluded=[], onChange}) {
+  const [query,setQuery]=useState("");
+  const blocked=new Set(excluded.filter(Boolean).map(String));
+  const selected=new Set((values||[]).filter(Boolean).map(String).filter(id=>!blocked.has(id)));
+  const available=alphabeticalTeachers(teachers).filter(t=>!blocked.has(String(t.id)));
+  const known=new Set(available.map(t=>String(t.id)));
+  const chosen=[...available.filter(t=>selected.has(String(t.id))), ...[...selected].filter(id=>!known.has(id)).map(id=>({id,name:"Не найден преподаватель: "+id}))];
+  const norm=v=>String(v||"").toLocaleLowerCase("ru").replace(/ё/g,"е").trim();
+  const terms=norm(query).split(/\s+/).filter(Boolean);
+  const visible=available.filter(t=>terms.every(term=>norm(t.name).includes(term)));
+  const toggle=id=>{id=String(id);const next=new Set(selected);if(next.has(id))next.delete(id);else next.add(id);onChange([...available.map(t=>String(t.id)).filter(i=>next.has(i)), ...[...next].filter(i=>!known.has(i))]);};
+  return <section className="commission-picker" aria-label="Члены комиссии">
+    <div className="commission-picker-head"><strong>Члены комиссии · {chosen.length}</strong><button type="button" className="btn ghost sm" disabled={!chosen.length} onClick={()=>onChange([])}>Очистить</button></div>
+    <div className="commission-picker-chosen">{chosen.length?chosen.map(t=><button type="button" className="commission-picker-chip" key={t.id} title={'Убрать: '+t.name} onClick={()=>toggle(t.id)}>{t.name}<span aria-hidden="true">×</span></button>):<small className="muted">Комиссия пока не выбрана</small>}</div>
+    <input className="lists-search" aria-label="Поиск членов комиссии" placeholder="Поиск по фамилии или ФИО…" value={query} onChange={e=>setQuery(e.target.value)}/>
+    <div className="commission-picker-list">{visible.length?visible.map(t=><label key={t.id} className={'commission-picker-row'+(selected.has(String(t.id))?' is-selected':'')}><input type="checkbox" checked={selected.has(String(t.id))} onChange={()=>toggle(t.id)}/><span>{t.name||"Без имени"}</span></label>):<small className="muted">Преподаватели не найдены</small>}</div>
+    <small className="muted">Найдено: {visible.length} · Можно выбрать нескольких преподавателей</small>
+  </section>;
+}
 function AssessmentGridEditor({entry,data,onSave,onClose}) {
   const byId = (rows,id) => (rows||[]).find(x=>String(x.id)===String(id));
   const {groups,subjects,teachers,rooms} = data;
@@ -26431,14 +26457,13 @@ function AssessmentGridEditor({entry,data,onSave,onClose}) {
   const [draft,setDraft] = useState(()=>({...entry,groupIds:assessmentGroupIds(entry),teacherIds:assessmentTeacherIds(entry),roomIds:assessmentRoomIds(entry),groupSubgroups:{...entry.groupSubgroups},commissionTeacherIds:[...(entry.commissionTeacherIds||[])],durationMinutes:assessmentDuration(entry,data.config),startTime:start==null?"":`${String(Math.floor(start/60)).padStart(2,"0")}:${String(start%60).padStart(2,"0")}`}));
   const [busy,setBusy] = useState(false);
   const [error,setError] = useState("");
-  const [commission,setCommission] = useState(false);
   const ids = field=>[...new Set((draft[field]||[]).filter(Boolean).map(String))];
   const groupIds=ids("groupIds"),teacherIds=ids("teacherIds"),roomIds=ids("roomIds");
   const participantIds=[...new Set([...teacherIds,...ids("commissionTeacherIds")])];
   const validTime=validAssessmentTime(draft);
   const valid=groupIds.length && teacherIds.length && draft.subjectId && draft.date && validTime;
   const update=(field,value)=>setDraft(d=>({...d,[field]:value}));
-  const pick=(field,i,value)=>setDraft(d=>{const a=[...(d[field]||[])];a[i]=value;return {...d,[field]:a};});
+  const pick=(field,i,value)=>setDraft(d=>{const a=[...(d[field]||[])];a[i]=value;return {...d,[field]:a,...(field==="teacherIds"?{commissionTeacherIds:(d.commissionTeacherIds||[]).filter(id=>!a.map(String).includes(String(id)))}:{})};});
   const select=(label,field,i,rows)=><label key={`${field}_${i}`}>{label}<SearchableSelect value={draft[field]?.[i]||""} onChange={v=>pick(field,i,v)} options={[{value:"",label:"Не выбрано"},...rows.filter(x=>String(x.id)!==String(draft[field]?.[1-i]||"")).map(x=>({value:x.id,label:x.name}))]} placeholder="Выберите…"/></label>;
   const warnings=useMemo(()=>valid?assessmentConflicts(data,{...draft,groupId:groupIds[0],groupIds,teacherId:teacherIds[0],teacherIds,roomId:roomIds[0],roomIds},entry.id):[],[draft,data,entry.id]);
   const commit=async(remove=false)=>{
@@ -26466,8 +26491,8 @@ function AssessmentGridEditor({entry,data,onSave,onClose}) {
     {[0,1].map(i=>select(`Преподаватель ${i+1}`,"teacherIds",i,teachers))}
     {[0,1].map(i=>select(`Аудитория ${i+1}`,"roomIds",i,rooms))}
     <label>Примечание<input value={draft.note||""} onChange={e=>update("note",e.target.value)}/></label>
-  </div><button type="button" className="btn ghost sm" onClick={()=>setCommission(v=>!v)}>Комиссия · {ids("commissionTeacherIds").length}</button>
-  {commission&&<div className="week-parity-grid">{teachers.filter(t=>!teacherIds.includes(String(t.id))).map(t=><label key={t.id}><input type="checkbox" checked={ids("commissionTeacherIds").includes(String(t.id))} onChange={e=>update("commissionTeacherIds",e.target.checked?[...ids("commissionTeacherIds"),String(t.id)]:ids("commissionTeacherIds").filter(x=>x!==String(t.id)))}/>{t.name}</label>)}</div>}
+  </div><CommissionPicker teachers={teachers} values={ids("commissionTeacherIds")} excluded={teacherIds} onChange={v=>update("commissionTeacherIds",v)}/>
+
   {warnings.length>0&&<div className="notice">{warnings.map(w=><div key={w}>⚠ {w}</div>)}</div>}{error&&<div className="notice">{error}</div>}
   <div className="modal-actions"><button className="btn ghost" disabled={busy} onClick={()=>commit(true)}>Удалить</button><button className="btn ghost" disabled={busy} onClick={onClose}>Отмена</button><button className="btn primary" disabled={busy||!valid||warnings.length>0} onClick={()=>commit()}>{busy?"Сохраняю…":"Сохранить"}</button></div></div></Modal>;
 }
@@ -26741,7 +26766,6 @@ function AttestationPanel({ data, set, onPublish, onSaveAssessment }) {
   const [year, setYear] = useState(years[0] || currentAcademicYearLabel());
   const [subtab, setSubtab] = useState("main");
   const [formOpen, setFormOpen] = useState(false);
-  const [commissionOpen, setCommissionOpen] = useState(false);
   const examFormPanelRef = useRef(null);
   useEffect(() => { if (formOpen) examFormPanelRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" }); }, [formOpen]);
   const [mainView, setMainView] = useState("table");
@@ -26801,7 +26825,7 @@ function AttestationPanel({ data, set, onPublish, onSaveAssessment }) {
     while (next.length < 2) next.push("");
     next[index] = value;
     if (value && next[1 - index] === value) next[1 - index] = "";
-    return { ...f, [field]: next.slice(0, 2), ...(field === "groupIds" ? {groupSubgroups: Object.fromEntries(Object.entries(f.groupSubgroups || {}).filter(([id]) => next.includes(id)))} : {}) };
+    return { ...f, [field]: next.slice(0, 2), ...(field === "groupIds" ? {groupSubgroups: Object.fromEntries(Object.entries(f.groupSubgroups || {}).filter(([id]) => next.includes(id)))} : {}), ...(field === "teacherIds" ? {commissionTeacherIds:(f.commissionTeacherIds||[]).filter(id=>!next.map(String).includes(String(id)))} : {}) };
   });
   const addEntry = () => {
     if (!selectedGroupIds.length || !form.subjectId || !selectedTeacherIds.length || !form.date || !validTime || formConflicts.length) return;
@@ -26815,20 +26839,9 @@ function AttestationPanel({ data, set, onPublish, onSaveAssessment }) {
     };
     set("interimAssessments")([...(data.interimAssessments || []), entry]);
     setForm((f) => ({ groupIds: ["", ""], subjectId: "", teacherIds: ["", ""], commissionTeacherIds: [], groupSubgroups: {}, roomIds: ["", ""], date: f.date, startTime: f.startTime, durationMinutes:f.durationMinutes, kind: f.kind, note: "" }));
-    setCommissionOpen(false);
     setFormOpen(false);
   };
   const remove = (id) => set("interimAssessments")((data.interimAssessments || []).filter((a) => a.id !== id));
-  const toggleCommission = (teacherId) => {
-    if (selectedTeacherIds.includes(String(teacherId))) return;
-    setForm((f) => ({
-      ...f,
-      commissionTeacherIds: (f.commissionTeacherIds || []).includes(teacherId)
-        ? (f.commissionTeacherIds || []).filter((id) => id !== teacherId)
-        : [...(f.commissionTeacherIds || []), teacherId],
-    }));
-  };
-  const commissionNames = (form.commissionTeacherIds || []).map((id) => byId(teachers, id)?.name).filter(Boolean);
   const gridDates = Array.from({ length: 7 }, (_, i) => addDays(calendarMonday, i));
   const scopedRows = rows.filter(r => calendarMode === "all" || (calendarEntityId && (calendarMode === "group" ? assessmentGroupIds(r).includes(String(calendarEntityId)) : [...assessmentTeacherIds(r), ...(r.commissionTeacherIds || []).map(String)].includes(String(calendarEntityId)))));
   const calendarRows = scopedRows.filter(r => r.date >= gridDates[0] && r.date <= gridDates[6]);
@@ -26855,7 +26868,6 @@ function AttestationPanel({ data, set, onPublish, onSaveAssessment }) {
   }
   const openExamSlot = (date, startTime) => {
     setForm({ groupIds: [calendarMode === "group" && calendarEntityId ? String(calendarEntityId) : "", ""], subjectId: "", teacherIds: [calendarMode === "teacher" && calendarEntityId ? String(calendarEntityId) : "", ""], commissionTeacherIds: [], groupSubgroups: {}, roomIds: ["", ""], date, startTime, kind: initialKind, note: "" });
-    setCommissionOpen(false);
     setFormOpen(true);
   };
 
@@ -26993,11 +27005,11 @@ function AttestationPanel({ data, set, onPublish, onSaveAssessment }) {
             {[0,1].map(i=><label key={i}>Аудитория {i+1}<SearchableSelect value={form.roomIds?.[i] || ""} onChange={v=>setParticipantAt("roomIds",i,v)} options={[{value:"",label:"Не назначена"},...rooms.filter(r=>r.id!==form.roomIds?.[1-i]).map(r=>({value:r.id,label:r.name}))]} placeholder={i ? "Дополнительная аудитория (необязательно)" : "Аудитория…"}/></label>)}
             <label>Примечание<input aria-label="Примечание" value={form.note} onChange={(e)=>setForm((f)=>({...f,note:e.target.value}))} placeholder="Необязательно" /></label>
           </div>
-          <div className="attestation-commission-line"><button className="btn ghost sm" type="button" onClick={()=>setCommissionOpen((v)=>!v)}><Users size={14}/> Комиссия отдельно {commissionNames.length ? `· выбрано ${commissionNames.length}` : "· не выбрана"}</button><small className="muted">Ведущие преподаватели не считаются членами комиссии автоматически.</small></div>
-          {commissionOpen && <div className="bulk-panel attestation-commission-panel"><div className="config-label">Члены комиссии</div><div className="week-parity-grid">{teachers.filter((t)=>!selectedTeacherIds.includes(String(t.id))).map((t)=>{const selected=(form.commissionTeacherIds||[]).includes(t.id);return <button key={t.id} type="button" className={`week-chip ${selected?"selected odd":""}`} style={{width:"auto",padding:"0 10px"}} onClick={()=>toggleCommission(t.id)}>{t.name}</button>;})}</div></div>}
+          <CommissionPicker teachers={teachers} values={form.commissionTeacherIds} excluded={selectedTeacherIds} onChange={v=>setForm(f=>({...f,commissionTeacherIds:v}))}/><small className="muted">Ведущие преподаватели не считаются членами комиссии автоматически.</small>
+
           {!validTime && <p className="stream-confirm-text">⚠️ Укажите время и продолжительность от 30 минут в пределах даты.</p>}
           {formConflicts.length>0 && <div className="notice" style={{marginTop:8}}>{formConflicts.map((c,i)=><div key={i}>⚠️ {c}</div>)}</div>}
-          <div className="attestation-form-actions"><small className="muted">Время начала задаётся свободно, не привязано к номерам пар. Продолжительность — не менее 30 минут.</small><div><button className="btn ghost sm" onClick={()=>{setFormOpen(false);setCommissionOpen(false);}}>Отмена</button> <button className="btn primary sm" onClick={addEntry} disabled={!selectedGroupIds.length || !form.subjectId || !selectedTeacherIds.length || !form.date || !validTime || formConflicts.length > 0}>Сохранить экзамен</button></div></div>
+          <div className="attestation-form-actions"><small className="muted">Время начала задаётся свободно, не привязано к номерам пар. Продолжительность — не менее 30 минут.</small><div><button className="btn ghost sm" onClick={()=>{setFormOpen(false);}}>Отмена</button> <button className="btn primary sm" onClick={addEntry} disabled={!selectedGroupIds.length || !form.subjectId || !selectedTeacherIds.length || !form.date || !validTime || formConflicts.length > 0}>Сохранить экзамен</button></div></div>
         </div>}
 
         <div className="att-filter-bar">
@@ -27077,7 +27089,7 @@ function AttestationPanel({ data, set, onPublish, onSaveAssessment }) {
             <div className="config-label">Состав комиссии</div>
             <div style={{maxWidth:520,marginBottom:10}}><SearchableSelect value={debtForm.chairTeacherId} onChange={(v)=>setDebtForm((f)=>({...f,chairTeacherId:v,memberTeacherIds:(f.memberTeacherIds||[]).filter((id)=>id!==v)}))} options={teachers.map((t)=>({value:t.id,label:t.name}))} placeholder="Председатель комиссии…" /></div>
             <div className="config-label">Члены комиссии</div>
-            <div className="week-parity-grid">{teachers.filter((t)=>t.id!==debtForm.chairTeacherId && t.id!==debtForm.teacherId).map((t)=>{const selected=(debtForm.memberTeacherIds||[]).includes(t.id);return <button key={t.id} type="button" className={`week-chip ${selected?"selected odd":""}`} style={{width:"auto",padding:"0 10px"}} onClick={()=>toggleDebtMember(t.id)}>{t.name}</button>;})}</div>
+            <CommissionPicker teachers={teachers} values={debtForm.memberTeacherIds} excluded={[debtForm.chairTeacherId,debtForm.teacherId]} onChange={v=>setDebtForm(f=>({...f,memberTeacherIds:v}))}/>
           </div>}
           <div className="notice" style={{marginTop:10}}><b>Свободное назначение.</b> Время задаётся вручную и не привязано к номерам пар. Для ликвидации задолженности не применяются ограничения занятости: можно назначать несколько записей одновременно, использовать занятую в обычном расписании аудиторию и назначать преподавателя, даже если в это время у него есть другое занятие.</div>
           <button className="btn primary sm" style={{marginTop:10}} onClick={addDebtEntry} disabled={!debtForm.groupId || !debtForm.subjectId || !debtForm.controlKind || !debtForm.date || !debtForm.time || !debtForm.roomId || (debtForm.mode === "regular" ? !debtForm.teacherId : !debtForm.chairTeacherId)}>Добавить</button>
@@ -28727,7 +28739,9 @@ export default function App() {
   const scheduleRouteGroupIdRef = useRef(initialHashRoute.adminScheduleGroupId || "");
   const [tab, setTab] = useState("semester");
   const [pendingLoadStreamId, setPendingLoadStreamId] = useState("");
-  const [data, setData] = useState(null);
+  const [rawData, setData] = useState(null);
+  const sortedTeacherDirectory = useMemo(()=>alphabeticalTeachers(rawData?.teachers),[rawData?.teachers]);
+  const data = useMemo(()=>rawData ? {...rawData,teachers:sortedTeacherDirectory} : rawData,[rawData,sortedTeacherDirectory]);
   const [loaded, setLoaded] = useState(false);
   const [fullDataLoaded, setFullDataLoaded] = useState(false);
   const editorLoadedRef = useRef(false);
@@ -32978,6 +32992,16 @@ const CSS = `
 .attestation-form-grid{grid-template-columns:repeat(4,minmax(175px,1fr));align-items:end}
 .attestation-form-grid>label{display:flex;flex-direction:column;gap:5px;min-width:0;font-size:12px;font-weight:650;color:var(--ink-soft)}
 .attestation-form-grid input,.attestation-form-grid select{width:100%;min-width:0}
+.commission-picker{border:1px solid var(--line,#ddd);border-radius:10px;padding:12px;display:grid;gap:8px;margin:10px 0;min-width:0}
+.commission-picker-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.commission-picker-chosen{display:flex;flex-wrap:wrap;gap:6px;max-height:120px;overflow:auto}
+.commission-picker-chip{display:inline-flex;align-items:center;gap:8px;border:1px solid var(--line,#cbd5e1);border-radius:16px;background:var(--surface,#fff);color:inherit;padding:5px 10px;cursor:pointer;text-align:left}
+.commission-picker-chip span{font-size:17px;line-height:1}
+.commission-picker .lists-search{width:100%;max-width:none;box-sizing:border-box}
+.commission-picker-list{max-height:220px;overflow:auto;border:1px solid var(--line,#ddd);border-radius:8px;padding:4px;display:grid;align-content:start}
+.commission-picker-row{display:flex!important;flex-direction:row!important;align-items:center;gap:10px;padding:8px;border-radius:5px;cursor:pointer;font-size:13px}
+.commission-picker-row input[type=checkbox]{width:17px!important;height:17px!important;flex:none;margin:0!important}
+.commission-picker-row:hover,.commission-picker-row.is-selected{background:rgba(70,110,170,.10)}
 .attestation-commission-line{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .attestation-commission-panel{margin:0;padding:12px}
 .attestation-form-actions{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding-top:4px;border-top:1px solid var(--line)}
