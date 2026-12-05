@@ -26482,8 +26482,8 @@ function AssessmentGridEditor({entry,data,onSave,onClose}) {
   return <Modal title="Редактирование аттестации" onClose={()=>{if(!busy)onClose();}} modalClass="schedule-event-modal"><div className="attestation-form-panel"><div className="retake-form-grid attestation-form-grid">
     <label>Дата<input type="date" value={draft.date||""} onChange={e=>update("date",e.target.value)}/></label>
     <label>Начало<input type="time" value={draft.startTime||""} onChange={e=>update("startTime",e.target.value)}/></label>
-    <label>Продолжительность, мин<input type="number" min="30" max="1440" step="1" value={draft.durationMinutes} onChange={e=>update("durationMinutes",e.target.value)}/></label>
-    {!validTime&&<small>Минимум 30 минут; окончание в пределах даты.</small>}
+
+    {!validTime&&<small>Выберите время начала, чтобы аттестация завершилась в пределах даты.</small>}
     <label>Форма<select value={draft.kind||""} onChange={e=>update("kind",e.target.value)}>{types.map(x=><option key={x}>{x}</option>)}</select></label>
     <label>Дисциплина<SearchableSelect value={draft.subjectId||""} onChange={v=>update("subjectId",v)} options={subjects.map(x=>({value:x.id,label:x.name}))}/></label>
     {[0,1].map(i=>select(`Группа ${i+1}`,"groupIds",i,groups))}
@@ -26513,7 +26513,7 @@ function assessmentInterval(entry,config){
 }
 function assessmentDuration(entry,config){const [a,b]=assessmentInterval(entry,config);return a==null?30:Math.max(30,b-a);}
 function validAssessmentTime(entry){const start=assessmentMinutes(entry.startTime),d=Number(entry.durationMinutes);return start!=null&&Number.isInteger(d)&&d>=30&&start+d<=1440;}
-function assessmentTimeLabel(entry,config){const [a,b]=assessmentInterval(entry,config);return a==null?"—":`${assessmentClock(a)}–${assessmentClock(b)}`;}
+function assessmentTimeLabel(entry,config){const [a,b]=assessmentInterval(entry,config);return a==null?"—":assessmentClock(a);}
 function assessmentOverlapsRange(entry,config,range){return !!range&&assessmentIntervalsOverlap(assessmentInterval(entry,config),[range.start,range.end]);}
 function assessmentConflicts(data,entry,excludeId){
   const groups=assessmentGroupIds(entry), rooms=assessmentRoomIds(entry), teachers=[...assessmentTeacherIds(entry),...(entry.commissionTeacherIds||[]).map(String)];
@@ -26994,7 +26994,7 @@ function AttestationPanel({ data, set, onPublish, onSaveAssessment }) {
           <div className="retake-form-grid attestation-form-grid">
             <label>Дата<input aria-label="Дата экзамена" type="date" value={form.date} onChange={(e)=>setForm((f)=>({...f,date:e.target.value}))} /></label>
             <label>Начало<input aria-label="Время начала" type="time" step="60" value={form.startTime} onChange={(e)=>setForm((f)=>({...f,startTime:e.target.value}))} /></label>
-            <label>Продолжительность, мин<input type="number" min="30" max="1440" step="1" value={form.durationMinutes} onChange={e=>setForm(f=>({...f,durationMinutes:e.target.value}))}/></label>
+
             <label>Группа 1<SearchableSelect value={form.groupIds?.[0] || ""} onChange={(v)=>setParticipantAt("groupIds",0,v)} options={groups.map((g)=>({value:g.id,label:g.name}))} placeholder="Группа…" /></label>
             <label>Группа 2<SearchableSelect value={form.groupIds?.[1] || ""} onChange={(v)=>setParticipantAt("groupIds",1,v)} options={[{value:"",label:"Не выбрана"},...groups.map((g)=>({value:g.id,label:g.name}))]} placeholder="Дополнительная группа (необязательно)" /></label>
             {selectedGroupIds.map(id => <label key={id}>Элемент группы: {byId(groups,id)?.name || id}<select value={assessmentSubgroup(form,id)} onChange={e=>setForm(f=>({...f,groupSubgroups:{...f.groupSubgroups,[id]:Number(e.target.value)}}))}><option value={0}>Вся группа</option>{Array.from({length:Math.max(1,Number(byId(groups,id)?.subgroupCount ?? data.config?.subgroupCount ?? 2)||1)},(_,i)=><option key={i+1} value={i+1}>Подгруппа {i+1}</option>)}</select></label>)}
@@ -27007,9 +27007,9 @@ function AttestationPanel({ data, set, onPublish, onSaveAssessment }) {
           </div>
           <CommissionPicker teachers={teachers} values={form.commissionTeacherIds} excluded={selectedTeacherIds} onChange={v=>setForm(f=>({...f,commissionTeacherIds:v}))}/><small className="muted">Ведущие преподаватели не считаются членами комиссии автоматически.</small>
 
-          {!validTime && <p className="stream-confirm-text">⚠️ Укажите время и продолжительность от 30 минут в пределах даты.</p>}
+          {!validTime && <p className="stream-confirm-text">⚠️ Укажите допустимое время начала в пределах даты.</p>}
           {formConflicts.length>0 && <div className="notice" style={{marginTop:8}}>{formConflicts.map((c,i)=><div key={i}>⚠️ {c}</div>)}</div>}
-          <div className="attestation-form-actions"><small className="muted">Время начала задаётся свободно, не привязано к номерам пар. Продолжительность — не менее 30 минут.</small><div><button className="btn ghost sm" onClick={()=>{setFormOpen(false);}}>Отмена</button> <button className="btn primary sm" onClick={addEntry} disabled={!selectedGroupIds.length || !form.subjectId || !selectedTeacherIds.length || !form.date || !validTime || formConflicts.length > 0}>Сохранить экзамен</button></div></div>
+          <div className="attestation-form-actions"><small className="muted">Время начала задаётся свободно, не привязано к номерам пар.</small><div><button className="btn ghost sm" onClick={()=>{setFormOpen(false);}}>Отмена</button> <button className="btn primary sm" onClick={addEntry} disabled={!selectedGroupIds.length || !form.subjectId || !selectedTeacherIds.length || !form.date || !validTime || formConflicts.length > 0}>Сохранить экзамен</button></div></div>
         </div>}
 
         <div className="att-filter-bar">
