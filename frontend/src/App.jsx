@@ -11285,7 +11285,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
   const selectScheduleViewId = (id) => {
     const next = String(id || "");
     setViewId(next);
-    if(viewKind==="group"){setWeekScope("week");setScheduleWeek(Math.max(1,Math.min(totalWeeksInSchedule||1,currentWeekGuess||1)));}
+    // Keep the selected week when navigating between timetable entities.
     if (viewKind === "group" && typeof onRouteGroupChange === "function") onRouteGroupChange(next);
   };
   const openGroupFromTeacherCard = (groupId) => {
@@ -11295,7 +11295,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
     setInspecting(null);
     setViewKind("group");
     setViewId(next);
-    setWeekScope("week");setScheduleWeek(Math.max(1,Math.min(totalWeeksInSchedule||1,currentWeekGuess||1)));
+    // Opening a group from a teacher card keeps the selected week.
     if (typeof onRouteGroupChange === "function") onRouteGroupChange(next);
   };
   const openTeacherFromGroupCard = (teacherId) => {
