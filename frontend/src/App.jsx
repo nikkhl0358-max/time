@@ -1,6 +1,6 @@
 /** Интерфейс редактора и публичного расписания; рабочие данные доступны после серверного входа. */
 import { authRequest } from "./auth.js";
-import { EDITOR_SECTIONS, editorTabSections, editorMissingSections, setEditorDeferred, editorBootstrapGet, editorHydrate, editorExportDownload } from "./editorTransport.js";
+import { EDITOR_SECTIONS, editorTabSections as baseEditorTabSections, editorMissingSections, setEditorDeferred, editorBootstrapGet, editorHydrate, editorExportDownload } from "./editorTransport.js";
 import { useState, useEffect, useRef, useMemo, useCallback, memo, useDeferredValue, Fragment, startTransition } from "react";
 import Papa from "papaparse";
 import * as XLSX from "xlsx-js-style";
@@ -218,7 +218,7 @@ function visibleWeeksForAssignedOccurrence(data, inst, assignment) {
     if (!date || !weekDayWithinSemester(data.config, week, Number(assignment.day))) continue;
     if (isNoClassDate(data, date)) continue;
     if (!instanceAppliesToDate(data.config, inst, date)) continue;
-    if (streamGroups(inst).some((gid) => !!isGroupOnPractice(data, gid, date))) continue;
+    if (!isPracticeMeeting(inst) && streamGroups(inst).some((gid) => !!isGroupOnPractice(data, gid, date))) continue;
     out.push(Number(week));
   }
   return [...new Set(out)].sort((a,b)=>a-b);
@@ -10801,7 +10801,11 @@ function HoursPlanPanel({ data, set }) {
 
 /* ============================== schedule rendering helpers ============================== */
 
+function isPracticeMeeting(inst) {
+  return !!inst?.isScheduleEvent && (inst.eventKind === "practice_meeting" || /собрани[еия]\s+по\s+(?:(?:учебной|производственной|преддипломной)\s+)?практике/iu.test(String(inst.eventTitle || "")));
+}
 function scheduleEventKind(inst) {
+  if (isPracticeMeeting(inst)) return "practice_meeting";
   const raw = String(inst?.eventKind || inst?.eventType || "event").toLowerCase();
   if (raw === "practice_meeting") return "practice_meeting";
   if (raw === "external_class") return "external_class";
@@ -13580,7 +13584,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
         if (date < data.config.semesterStart || date > data.config.semesterEnd) continue;
         if (isNoClassDate(data, date)) continue;
         if (!instanceAppliesToDate(data.config, inst, date)) continue;
-        if (inst.eventKind!=="practice_meeting" && streamGroups(inst).some((gid) => isGroupOnPractice(data, gid, date))) continue;
+        if (!isPracticeMeeting(inst) && streamGroups(inst).some((gid) => isGroupOnPractice(data, gid, date))) continue;
         const participantSig = (inst.streamParticipants || []).map((p)=>`${String(p?.groupId||"")}:${Number(p?.subgroup||0)}:${String(p?.loadId||"")}`).sort().join(",");
         const groupSig = [...new Set(streamGroups(inst).map(String))].sort().join(",");
         const teacherSig = instanceTeacherIds(inst).sort().join(",");
@@ -14559,7 +14563,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
   // но assignment продолжал жить в storage: занятие исчезало из «Не размещено»,
   // а окно «Добавить подгруппу» сообщало фантомное «сейчас: Пн, 2 пара».
   const assignmentPracticeConflictForWeek = (inst, assignment, week) => {
-    if (!inst || inst.eventKind==="practice_meeting" || !assignment || !data.config.semesterStart || !week) return null;
+    if (!inst || isPracticeMeeting(inst) || !assignment || !data.config.semesterStart || !week) return null;
     const weeks = weekNumbersForInstance(data.config, inst).map(Number);
     if (!weeks.includes(Number(week))) return null;
     const date = addDays(addDays(mondayOf(data.config.semesterStart), (Number(week) - 1) * 7), Number(assignment.day));
@@ -21467,7 +21471,7 @@ th{background:#1E3A5F;color:#ffffff;}
       <span className="lesson-meta"><span>{assessmentGroupNames(row,id=>byId(data.groups,id)?.name).join(", ")}</span><span>{assessmentTeacherIds(row).map(id=>byId(data.teachers,id)?.name).filter(Boolean).join(", ")}</span><span>{assessmentRoomNames(row,id=>byId(data.rooms,id)?.name) || "Без аудитории"}</span></span>
     </button>);
   };
-  const practiceMeetingCards = (groupId,day,p) => groupCellFor(groupId,day,p).filter(c=>c.inst.eventKind==="practice_meeting").map(c=><div key={c.inst.instId} className="lesson-chip schedule-event-chip" onClick={e=>{e.stopPropagation();setInspecting(c.inst.instId);}}><div className="lesson-subject">Собрание по практике</div><div className="lesson-meta"><span>{c.inst.eventStartTime}–{c.inst.eventEndTime}</span><span>{instanceTeacherNames(data,c.inst).join(", ")}</span><span>{instanceGroupNames(data,c.inst).join(", ")}</span><span>{assignmentRoomLabel(data,c.a)}</span></div></div>);
+  const practiceMeetingCards = (groupId,day,p) => groupCellFor(groupId,day,p).filter(c=>isPracticeMeeting(c.inst)).map(c=><div key={c.inst.instId} className="lesson-chip schedule-event-chip" onClick={e=>{e.stopPropagation();setInspecting(c.inst.instId);}}><div className="lesson-subject">Собрание по практике</div><div className="lesson-meta"><span>{c.inst.eventStartTime}–{c.inst.eventEndTime}</span><span>{instanceTeacherNames(data,c.inst).join(", ")}</span><span>{instanceGroupNames(data,c.inst).join(", ")}</span><span>{assignmentRoomLabel(data,c.a)}</span></div></div>);
   const renderSplitSchedulePane = () => {
     if (!splitScheduleOpen) return null;
     return <div className="schedule-split-pane schedule-split-secondary">
@@ -27178,7 +27182,7 @@ function PracticeMeetingPanel({data,set,onCellPatch}) {
   const [gq,setGq]=useState(""), [tq,setTq]=useState("");
   const schedule=data.schedule;
   const meetings=new Map();
-  for(const inst of schedule?.instances||[]) if(inst.eventKind==="practice_meeting" && schedule.assignment?.[inst.instId]) {const id=inst.eventSeriesId||inst.instId;if(!meetings.has(id))meetings.set(id,inst);}
+  for(const inst of schedule?.instances||[]) if(isPracticeMeeting(inst) && schedule.assignment?.[inst.instId]) {const id=inst.eventSeriesId||inst.instId;if(!meetings.has(id)||(!schedule.assignment[meetings.get(id).instId]?.roomId&&schedule.assignment[inst.instId]?.roomId))meetings.set(id,inst);}
   const name=(arr,id)=>arr.find(x=>String(x.id)===String(id))?.name||"";
   const open=(inst=null)=>{setError("");setGq("");setTq("");const a=inst&&schedule.assignment[inst.instId];setDraft(inst?{seriesId:inst.eventSeriesId||inst.instId,date:dateForWeekDay(data.config,inst.customWeeks?.[0]||1,a.day),startTime:inst.eventStartTime,endTime:inst.eventEndTime,roomId:a.roomId||"",groupIds:streamGroups(inst).map(String),teacherIds:instanceTeacherIds(inst)}:{date:todayISO(),startTime:"10:00",endTime:"10:30",roomId:"",groupIds:[],teacherIds:[]});};
   const update=(k,v)=>setDraft(d=>({...d,[k]:v}));
@@ -27214,6 +27218,37 @@ function PracticeMeetingPanel({data,set,onCellPatch}) {
     <input placeholder="Поиск руководителя" value={tq} onChange={e=>setTq(e.target.value)}/><EventParticipantPicker title={`Руководители (${draft.teacherIds.length}/4)`} items={data.teachers.slice().sort((a,b)=>a.name.localeCompare(b.name,"ru")).filter(x=>x.name.toLowerCase().includes(tq.toLowerCase()))} selectedIds={draft.teacherIds} onChange={v=>{if(v.length<=4){update("teacherIds",v);setError("");}else setError("Не более четырёх руководителей.");}}/><p className="muted">{draft.teacherIds.map(id=>name(data.teachers,id)).join(", ")}</p>
     {error&&<div className="manual-error" role="alert">{error}</div>}<div className="modal-actions">{draft.seriesId&&<button className="btn danger" disabled={saving} onClick={()=>{if(window.confirm("Удалить собрание?"))save(true);}}>Удалить</button>}<span className="spacer"/><button className="btn ghost" disabled={saving} onClick={()=>setDraft(null)}>Отмена</button><button className="btn primary" disabled={saving} onClick={()=>save()}>{saving?"Сохранение…":"Сохранить"}</button></div></Modal>}
   </div>;
+}
+
+function EventsRegistry({data,set,onCellPatch}) {
+  const [query,setQuery]=useState(""), [busy,setBusy]=useState(false), [error,setError]=useState("");
+  const schedule=data.schedule;
+  const rows=useMemo(()=>{
+    const series=new Map();
+    for(const inst of schedule?.instances||[]){
+      if(!inst?.isScheduleEvent)continue;
+      const id=String(inst.eventSeriesId||inst.instId), a=schedule.assignment?.[inst.instId];
+      if(!series.has(id))series.set(id,{id,inst,members:[],dates:new Set(),rooms:new Set(),groups:new Set(),teachers:new Set()});
+      const row=series.get(id);row.members.push(inst);
+      if(a){for(const w of weekNumbersForInstance(data.config,inst)){const date=dateForWeekDay(data.config,w,Number(a.day));if(date)row.dates.add(date);} const room=assignmentRoomLabel(data,a);if(room)row.rooms.add(room);}
+      instanceGroupNames(data,inst).forEach(n=>row.groups.add(n));instanceTeacherNames(data,inst).forEach(n=>row.teachers.add(n));
+    }
+    return [...series.values()].map(r=>({...r,dates:[...r.dates].sort(),rooms:[...r.rooms],groups:[...r.groups],teachers:[...r.teachers].sort((a,b)=>a.localeCompare(b,"ru"))})).sort((a,b)=>(a.dates[0]||"9999").localeCompare(b.dates[0]||"9999")||String(a.inst.eventTitle||"").localeCompare(String(b.inst.eventTitle||""),"ru"));
+  },[schedule,data.config,data.groups,data.teachers,data.rooms]);
+  const remove=async(row)=>{
+    if(busy||!onCellPatch)return;
+    if(row.dates.some(d=>d<todayISO())){setError("Прошедшее мероприятие зафиксировано.");return;}
+    if(!window.confirm(`Удалить «${row.inst.eventTitle||scheduleEventLabel(row.inst)}» из расписания всех участников?`))return;
+    const ids=row.members.map(x=>String(x.instId)), idSet=new Set(ids);
+    const delta={instancesSet:{},assignmentSet:{},instancesRemove:ids,assignmentRemove:ids,lockedAdd:[],lockedRemove:ids,unplacedAdd:[],unplacedRemove:ids,baseById:Object.fromEntries(row.members.map(x=>[x.instId,{instance:x,assignment:schedule.assignment?.[x.instId]||null,locked:(schedule.locked||[]).includes(x.instId),unplaced:(schedule.unplaced||[]).includes(x.instId)}]))};
+    setBusy(true);setError("");
+    try{await onCellPatch(delta);set("schedule")(prev=>{const assignment={...(prev.assignment||{})};ids.forEach(id=>delete assignment[id]);return {...prev,assignment,instances:(prev.instances||[]).filter(x=>!idSet.has(String(x.instId))),locked:(prev.locked||[]).filter(id=>!idSet.has(String(id))),unplaced:(prev.unplaced||[]).filter(id=>!idSet.has(String(id)))};});}catch(e){setError(e?.message||"Не удалось удалить мероприятие.");}finally{setBusy(false);}
+  };
+  const shown=rows.filter(r=>[r.inst.eventTitle,scheduleEventLabel(r.inst),...r.dates,...r.groups,...r.teachers,...r.rooms].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
+  return <div className="section"><header className="section-head"><h1>Мероприятия</h1><p>Все мероприятия из рабочего расписания, включая собрания по практике. Одно мероприятие отображается одной строкой, даже если занимает несколько пар. После изменения опубликованной недели опубликуйте её повторно.</p></header>
+    <div className="lists-toolbar"><input placeholder="Поиск по названию, группе, преподавателю, аудитории…" value={query} onChange={e=>setQuery(e.target.value)} style={{width:"min(100%, 600px)"}}/><span>Показано: {shown.length} из {rows.length}</span></div>
+    {error&&<div className="manual-error" role="alert">{error}</div>}
+    <div className="table-wrap"><table><thead><tr><th>Название / тип</th><th>Дата</th><th>Время</th><th>Группы</th><th>Преподаватели</th><th>Аудитория</th><th>Действия</th></tr></thead><tbody>{shown.map(r=><tr key={r.id}><td><strong>{r.inst.eventTitle||scheduleEventLabel(r.inst)}</strong><div className="muted">{scheduleEventLabel(r.inst)}</div></td><td>{r.dates.map(d=>formatRuDate(d)).join(", ")||"Не размещено"}</td><td>{r.inst.eventStartTime||""}–{r.inst.eventEndTime||""}</td><td>{r.groups.join(", ")||"—"}</td><td>{r.teachers.join(", ")||"—"}</td><td>{r.rooms.join(", ")||"Не назначена"}</td><td><button className="btn danger sm" disabled={busy||r.dates.some(d=>d<todayISO())} onClick={()=>remove(r)}><Trash2 size={14}/> Удалить</button></td></tr>)}</tbody></table>{!shown.length&&<p className="muted">Мероприятия не найдены.</p>}</div></div>;
 }
 
 function PracticesPanel({ data, set, onCellPatch }) {
@@ -27856,7 +27891,7 @@ function ReadOnlySchedule({ data, kind, initialViewId = "", initialSpecialtyRout
       // v1762: an event may occupy several timetable rows internally. In the
       // public semester view it must still be shown as ONE event occurrence.
       const seenPublicSemesterEvents = new Set();
-      for (const cell of publicDisplayLessons(dayRows.regular).filter(c=>!practice||c.inst.eventKind==="practice_meeting")) {
+      for (const cell of publicDisplayLessons(dayRows.regular).filter(c=>!practice||isPracticeMeeting(c.inst))) {
         if (cell.subOverride?.cancelled) continue;
         if (cell.inst?.isScheduleEvent) {
           const eventSeriesKey = String(cell.inst.eventSeriesId || cell.inst.instId || "");
@@ -28302,7 +28337,7 @@ function ReadOnlySchedule({ data, kind, initialViewId = "", initialSpecialtyRout
                             <div className="ev-row"><span className="ev-ico">👤</span> Руководитель: {supervisor}</div>
                             {practiceRoomBookings(practice).filter((b)=>b.date===date).map((b)=><div key={b.id} className="ev-row"><span className="ev-ico">📍</span> {b.period+1} пара ({periodTimeForGroupDay(data, viewId, day, b.period, date)}) · аудитория {byId(data.rooms,b.roomId)?.name||""}</div>)}
                             {practice.note && <div className="ev-row ev-subgroup">{practice.note}</div>}
-                          {[...new Map(lessonsFor(day,date).regular.filter(c=>c.inst.eventKind==="practice_meeting"&&!c.subOverride?.cancelled).map(c=>[c.inst.eventSeriesId||c.inst.instId,c])).values()].map(c=><div key={c.inst.instId} className="public-event"><div className="ev-row ev-subject">Собрание по практике</div><div className="ev-row">{c.inst.eventStartTime}–{c.inst.eventEndTime}</div><div className="ev-row">{instanceTeacherNames(data,c.inst).join(", ")}</div><div className="ev-row">{instanceGroupNames(data,c.inst).join(", ")}</div><div className="ev-row">{assignmentRoomLabel(data,c.a)}</div></div>)}
+                          {[...new Map(lessonsFor(day,date).regular.filter(c=>isPracticeMeeting(c.inst)&&!c.subOverride?.cancelled).map(c=>[c.inst.eventSeriesId||c.inst.instId,c])).values()].map(c=><div key={c.inst.instId} className="public-event"><div className="ev-row ev-subject">Собрание по практике</div><div className="ev-row">{c.inst.eventStartTime}–{c.inst.eventEndTime}</div><div className="ev-row">{instanceTeacherNames(data,c.inst).join(", ")}</div><div className="ev-row">{instanceGroupNames(data,c.inst).join(", ")}</div><div className="ev-row">{assignmentRoomLabel(data,c.a)}</div></div>)}
                           </div>
                         </div>
                       );
@@ -28635,6 +28670,8 @@ function HistoryPanel({ data }) {
 
 /* ============================== main app ============================== */
 
+const editorTabSections = tab => ["events", "practices"].includes(tab) ? ["loads", "schedule"] : baseEditorTabSections(tab);
+
 const ADMIN_TABS = [
   { key: "semester", label: "Семестр", icon: CalendarDays },
   { key: "constraints", label: "Ограничения", icon: Settings },
@@ -28651,6 +28688,7 @@ const ADMIN_TABS = [
   { key: "scenarios", label: "Сценарии замен", icon: Repeat },
   { key: "attestation", label: "Промежуточная аттестация", icon: GraduationCap },
   { key: "practices", label: "Практики", icon: Repeat },
+  { key: "events", label: "Мероприятия", icon: CalendarDays },
   { key: "conflicts", label: "Центр конфликтов", icon: AlertTriangle },
   { key: "bulkEdit", label: "Массовое редактирование", icon: Layers },
   { key: "analytics", label: "Аналитика аудиторий", icon: Building2 },
@@ -28685,6 +28723,7 @@ const TAB_SAVE_KEYS = {
   attestation: ["interimAssessments","debtLiquidations","examWeeks"],
   scheduleAssessment: ["interimAssessments"],
   practices: ["practices"],
+  events: [],
   conflicts: ["schedule","loads"],
   bulkEdit: ["schedule","loads","groups","teachers","rooms","subjects"],
   analytics: [],
@@ -32338,6 +32377,7 @@ export default function App() {
               {tab === "scenarios" && <SubstitutionScenariosPanel data={data} set={set} />}
               {tab === "attestation" && <AttestationPanel data={data} set={set} onPublish={publishSchedule} onSaveAssessment={saveAssessmentEdit} />}
               {tab === "practices" && <PracticesPanel data={data} set={set} onCellPatch={persistScheduleCellPatchNow} />}
+              {tab === "events" && <EventsRegistry data={data} set={set} onCellPatch={persistScheduleCellPatchNow} />}
               {tab === "conflicts" && <ConflictCenterPanel data={data} set={set} onAutoGenerate={runGenerate} />}
               {tab === "bulkEdit" && <BulkScheduleEditPanel data={data} set={set} />}
               {tab === "analytics" && <><SmartFormatPanel data={data} set={set} /><RoomAnalyticsPanel data={data} /></>}
