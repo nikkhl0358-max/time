@@ -21514,6 +21514,7 @@ th{background:#1E3A5F;color:#ffffff;}
                   onDrop={(e)=>{if(manualMode&&(draggingLessonRef.current||draggingUnplaced))handleGridDrop(e,day,p);}}
                   onClick={()=>{if(clickableEmpty&&!cells.length)setPending({day,period:p,groupId:splitGroupId});}}>
                   {examCards(splitScheduleKind,splitScheduleId,day,p)}
+                  {splitScheduleKind==="teacher" && splitPracticeDate && p===0 && practicesForTeacherOnDate(data,splitScheduleId,splitPracticeDate).map(tp=><div key={`split_pr_${tp.id}`} className="lesson-chip practice-chip teacher-practice-mark"><div className="lesson-subject">🧰 Практика · {byId(data.groups,tp.groupId)?.name||""}</div><div className="lesson-meta"><span>{tp.name||`${tp.kind} практика`}</span><span>не блокирует пары</span></div></div>)}
                   {splitGroupOverlap && <div className="group-overlap-badge compact" title={splitGroupOverlap.label}><span className="group-overlap-title"><AlertTriangle size={12}/> НАЛОЖЕНИЕ: {splitGroupOverlap.count}</span><span className="group-overlap-details">{splitGroupOverlap.label}</span></div>}
                   {cells.map((cell)=>{
                     const {subj,type}=lessonLabel(cell.inst,data);
@@ -27170,40 +27171,42 @@ function replacePracticeRoomBookings(data, practice, date, period, roomId) {
   return bookings;
 }
 function practicesForTeacherOnDate(data, teacherId, date) {
-  return (data.practices || []).filter((p) => p.teacherId === teacherId && p.dateStart <= date && date <= p.dateEnd);
+  return (data.practices || []).filter((p) => teacherId != null && String(teacherId) !== "" && String(p.teacherId || "") === String(teacherId) && p.dateStart <= date && date <= p.dateEnd);
 }
 
 function PracticeMeetingPanel({data,set,onCellPatch}) {
-  const [draft,setDraft]=useState(null), [error,setError]=useState(""), [saving,setSaving]=useState(false);
+  const [draft,setDraft]=useState(null), [error,setError]=useState(""), [saving,setSaving]=useState(false), [conflicts,setConflicts]=useState([]);
   const [gq,setGq]=useState(""), [tq,setTq]=useState("");
   const schedule=data.schedule;
   const meetings=new Map();
   for(const inst of schedule?.instances||[]) if(isPracticeMeeting(inst) && schedule.assignment?.[inst.instId]) {const id=inst.eventSeriesId||inst.instId;if(!meetings.has(id)||(!schedule.assignment[meetings.get(id).instId]?.roomId&&schedule.assignment[inst.instId]?.roomId))meetings.set(id,inst);}
   const name=(arr,id)=>arr.find(x=>String(x.id)===String(id))?.name||"";
-  const open=(inst=null)=>{setError("");setGq("");setTq("");const a=inst&&schedule.assignment[inst.instId];setDraft(inst?{seriesId:inst.eventSeriesId||inst.instId,date:dateForWeekDay(data.config,inst.customWeeks?.[0]||1,a.day),startTime:inst.eventStartTime,endTime:inst.eventEndTime,roomId:a.roomId||"",groupIds:streamGroups(inst).map(String),teacherIds:instanceTeacherIds(inst)}:{date:todayISO(),startTime:"10:00",endTime:"10:30",roomId:"",groupIds:[],teacherIds:[]});};
-  const update=(k,v)=>setDraft(d=>({...d,[k]:v}));
-  const save=async(remove=false)=>{
+  const open=(inst=null)=>{setError("");setConflicts([]);setGq("");setTq("");const a=inst&&schedule.assignment[inst.instId];setDraft(inst?{seriesId:inst.eventSeriesId||inst.instId,date:dateForWeekDay(data.config,inst.customWeeks?.[0]||1,a.day),startTime:inst.eventStartTime,endTime:inst.eventEndTime,roomId:a.roomId||"",groupIds:streamGroups(inst).map(String),teacherIds:instanceTeacherIds(inst)}:{date:todayISO(),startTime:"10:00",endTime:"10:30",roomId:"",groupIds:[],teacherIds:[]});};
+  const update=(k,v)=>{setConflicts([]);setError("");setDraft(d=>({...d,[k]:v}));};
+  const save=async(remove=false,confirmed=false)=>{
     if(!draft||saving)return;setError("");
     if(!schedule||!onCellPatch){setError("Сначала сформируйте расписание.");return;}
     const d=draft, week=weekNumberOf(data.config.semesterStart,d.date), day=weekdayOf(d.date), start=clockMinutes(d.startTime),end=clockMinutes(d.endTime);
     const old=(schedule.instances||[]).filter(x=>d.seriesId&&x.isScheduleEvent&&(x.eventSeriesId||x.instId)===d.seriesId), oldIds=old.map(x=>x.instId);
     if(old.some(x=>dateForWeekDay(data.config,x.customWeeks?.[0]||1,schedule.assignment[x.instId]?.day)<todayISO())){setError("Прошедшее собрание зафиксировано.");return;}
-    let periods=[];
+    let periods=[]; const issues=new Set(), overlapPeriods=new Set();
     if(!remove){
       if(!d.date||d.date<todayISO()||!weekDayWithinSemester(data.config,week,day)||!data.config.activeDays?.[day]||isNoClassDate(data,d.date)){setError("Выберите рабочую дату текущего семестра не ранее сегодняшнего дня.");return;}
       if(start==null||end==null||end<=start||!d.roomId||!d.groupIds.length||!d.teacherIds.length||d.teacherIds.length>4){setError("Выберите группы, аудиторию, 1–4 руководителей и корректное время.");return;}
       periods=eventOccupiedPeriods(data.config,d.startTime,d.endTime,data,d.groupIds,day,week);
       for(const o of scheduleOccurrences(data,d.date,d.date)){
         if(oldIds.includes(o.inst.instId)||!periods.includes(Number(o.a.period)))continue;
-        if(d.groupIds.some(g=>belongsToGroup(o.inst,g))||d.teacherIds.some(t=>instanceTeacherIds(o.inst).includes(t)||String(o.teacherId)===t)||assignmentRoomIds(o.a).map(String).includes(String(d.roomId))){setError("Пересечение с расписанием: "+(o.inst.eventTitle||name(data.subjects,o.inst.subjectId)||"занятие")+", "+(Number(o.a.period)+1)+" пара.");return;}
+        if(d.groupIds.some(g=>belongsToGroup(o.inst,g))||d.teacherIds.some(t=>instanceTeacherIds(o.inst).includes(t)||String(o.teacherId)===t)||assignmentRoomIds(o.a).map(String).includes(String(d.roomId))){issues.add("Пересечение с расписанием: "+(o.inst.eventTitle||name(data.subjects,o.inst.subjectId)||"занятие")+", "+(Number(o.a.period)+1)+" пара.");overlapPeriods.add(Number(o.a.period));}
       }
       for(const p of periods){
         const warnings=[...findDateConflicts(data,{date:d.date,period:p,roomId:d.roomId,includeSchedule:false}),...d.teacherIds.flatMap(t=>findDateConflicts(data,{date:d.date,period:p,teacherId:t,includeSchedule:false})),...d.groupIds.flatMap(g=>findDateConflicts(data,{date:d.date,period:p,groupId:g,includeSchedule:false}).filter(w=>!w.startsWith("у группы в это время практика")))];
-        if(warnings.length){setError(warnings[0]);return;}
+        if(warnings.length){warnings.forEach(w=>issues.add(w));overlapPeriods.add(Number(p));}
       }
     }
+    const currentConflicts=[...issues].sort();
+    if(!remove&&currentConflicts.length&&(!confirmed||JSON.stringify(currentConflicts)!==JSON.stringify(conflicts))){setConflicts(currentConflicts);return;}
     const seriesId=d.seriesId||`event_series_${uid()}`, stamp=Date.now().toString(36), instancesSet={},assignmentSet={};
-    periods.forEach((period,idx)=>{const instId=`${seriesId}__P${period}_${stamp}_${idx}`;instancesSet[instId]={instId,eventSeriesId:seriesId,isScheduleEvent:true,nonEducational:true,eventTitle:"Собрание по практике",eventKind:"practice_meeting",eventStartTime:d.startTime,eventEndTime:d.endTime,eventOccupiedPeriods:periods,eventStartOverlapPeriods:[],eventPrimaryPeriod:periods[0],subjectId:"",typeId:"",loadId:"",groupId:d.groupIds[0],groupIds:d.groupIds,streamGroupIds:d.groupIds.slice(1),streamParticipants:d.groupIds.slice(1).map(groupId=>({groupId,subgroup:0,loadId:""})),subgroup:0,teacherId:d.teacherIds[0],teacherIds:d.teacherIds,format:"inperson",weekPattern:"custom",customWeeks:[week],manualEvent:true,blockId:seriesId,blockIndex:idx,blockSize:periods.length,blockMode:"event-time-span"};assignmentSet[instId]={day,period,roomId:d.roomId,extraRoomId:null,half:null,manualEvent:true};});
+    periods.forEach((period,idx)=>{const instId=`${seriesId}__P${period}_${stamp}_${idx}`;instancesSet[instId]={instId,eventSeriesId:seriesId,isScheduleEvent:true,nonEducational:true,eventTitle:"Собрание по практике",eventKind:"practice_meeting",eventStartTime:d.startTime,eventEndTime:d.endTime,eventOccupiedPeriods:periods,eventStartOverlapPeriods:confirmed?[...overlapPeriods]:[],practiceMeetingConflictConfirmed:confirmed&&issues.size>0,eventPrimaryPeriod:periods[0],subjectId:"",typeId:"",loadId:"",groupId:d.groupIds[0],groupIds:d.groupIds,streamGroupIds:d.groupIds.slice(1),streamParticipants:d.groupIds.slice(1).map(groupId=>({groupId,subgroup:0,loadId:""})),subgroup:0,teacherId:d.teacherIds[0],teacherIds:d.teacherIds,format:"inperson",weekPattern:"custom",customWeeks:[week],manualEvent:true,blockId:seriesId,blockIndex:idx,blockSize:periods.length,blockMode:"event-time-span"};assignmentSet[instId]={day,period,roomId:d.roomId,extraRoomId:null,half:null,manualEvent:true};});
     const delta={instancesSet,assignmentSet,instancesRemove:oldIds,assignmentRemove:oldIds,lockedAdd:Object.keys(instancesSet),lockedRemove:oldIds,unplacedRemove:oldIds,unplacedAdd:[],baseById:Object.fromEntries([...old.map(x=>[x.instId,{instance:x,assignment:schedule.assignment[x.instId]||null,locked:(schedule.locked||[]).includes(x.instId),unplaced:(schedule.unplaced||[]).includes(x.instId)}]),...Object.keys(instancesSet).map(id=>[id,{instance:null,assignment:null,locked:false,unplaced:false}])])};
     setSaving(true);try{await onCellPatch(delta);set("schedule")(prev=>{const a={...(prev.assignment||{})};oldIds.forEach(id=>delete a[id]);return {...prev,instances:[...(prev.instances||[]).filter(x=>!oldIds.includes(x.instId)),...Object.values(instancesSet)],assignment:{...a,...assignmentSet},locked:[...new Set([...(prev.locked||[]).filter(id=>!oldIds.includes(id)),...Object.keys(instancesSet)])],unplaced:(prev.unplaced||[]).filter(id=>!oldIds.includes(id))};});setDraft(null);}catch(e){setError(e.message||"Не удалось сохранить собрание.");}finally{setSaving(false);}
   };
@@ -27212,7 +27215,7 @@ function PracticeMeetingPanel({data,set,onCellPatch}) {
     {draft&&<Modal title="Собрание по практике" onClose={()=>{if(!saving)setDraft(null);}}><div className="event-editor-grid"><label className="field"><span>Дата</span><input type="date" value={draft.date} onChange={e=>update("date",e.target.value)}/></label><label className="field"><span>Начало</span><input type="time" value={draft.startTime} onChange={e=>update("startTime",e.target.value)}/></label><label className="field"><span>Окончание</span><input type="time" value={draft.endTime} onChange={e=>update("endTime",e.target.value)}/></label><label className="field"><span>Аудитория</span><SearchableSelect value={draft.roomId} onChange={v=>update("roomId",v)} options={data.rooms.map(r=>({value:r.id,label:r.name}))} placeholder="Выберите аудиторию"/></label></div>
     <input placeholder="Поиск группы" value={gq} onChange={e=>setGq(e.target.value)}/><EventParticipantPicker title={`Группы (${draft.groupIds.length})`} items={data.groups.filter(x=>x.name.toLowerCase().includes(gq.toLowerCase()))} selectedIds={draft.groupIds} onChange={v=>update("groupIds",v)}/><p className="muted">{draft.groupIds.map(id=>name(data.groups,id)).join(", ")}</p>
     <input placeholder="Поиск руководителя" value={tq} onChange={e=>setTq(e.target.value)}/><EventParticipantPicker title={`Руководители (${draft.teacherIds.length}/4)`} items={data.teachers.slice().sort((a,b)=>a.name.localeCompare(b.name,"ru")).filter(x=>x.name.toLowerCase().includes(tq.toLowerCase()))} selectedIds={draft.teacherIds} onChange={v=>{if(v.length<=4){update("teacherIds",v);setError("");}else setError("Не более четырёх руководителей.");}}/><p className="muted">{draft.teacherIds.map(id=>name(data.teachers,id)).join(", ")}</p>
-    {error&&<div className="manual-error" role="alert">{error}</div>}<div className="modal-actions">{draft.seriesId&&<button className="btn danger" disabled={saving} onClick={()=>{if(window.confirm("Удалить собрание?"))save(true);}}>Удалить</button>}<span className="spacer"/><button className="btn ghost" disabled={saving} onClick={()=>setDraft(null)}>Отмена</button><button className="btn primary" disabled={saving} onClick={()=>save()}>{saving?"Сохранение…":"Сохранить"}</button></div></Modal>}
+    {conflicts.length>0&&<div role="alert" style={{background:"#fff4d6",color:"#795400",padding:10,borderRadius:6,marginTop:8}}><strong>Обнаружены пересечения</strong><ul style={{margin:"6px 0",paddingLeft:20}}>{conflicts.map(w=><li key={w}>{w}</li>)}</ul><div>Собрание можно сохранить. Существующие занятия останутся в расписании.</div></div>}{error&&<div className="manual-error" role="alert">{error}</div>}<div className="modal-actions">{draft.seriesId&&<button className="btn danger" disabled={saving} onClick={()=>{if(window.confirm("Удалить собрание?"))save(true);}}>Удалить</button>}<span className="spacer"/><button className="btn ghost" disabled={saving} onClick={()=>setDraft(null)}>Отмена</button><button className="btn primary" disabled={saving} onClick={()=>save(false,conflicts.length>0)}>{saving?"Сохранение…":conflicts.length?"Сохранить несмотря на пересечения":"Сохранить"}</button></div></Modal>}
   </div>;
 }
 
@@ -31630,6 +31633,31 @@ export default function App() {
       ];
     };
 
+    // Publish practice ranges only for the selected weeks, keeping other dates frozen.
+    const mergePublishedPractices = (previousRows, freshRows, weeks) => {
+      const target = new Set(weeks.map(Number));
+      const slice = (rows, selected) => (rows || []).flatMap(row => {
+        if (!row.dateStart || !row.dateEnd || row.dateStart > row.dateEnd) return [];
+        const parts = [];
+        let start = null, end = null;
+        const push = () => {
+          if (!start) return;
+          parts.push({...row, id: `${row._practiceSourceId || row.id}__PUB_${start}`, _practiceSourceId: row._practiceSourceId || row.id,
+            dateStart:start, dateEnd:end, roomBookings:practiceRoomBookings(row).filter(b=>b.date>=start && b.date<=end)});
+          start = null; end = null;
+        };
+        for (let date=row.dateStart; date<=row.dateEnd; date=addDays(date,1)) {
+          if (target.has(weekNumberOf(current.config.semesterStart,date)) === selected) {
+            if (!start) start=date;
+            end=date;
+          } else push();
+        }
+        push();
+        return parts;
+      });
+      return JSON.parse(JSON.stringify([...slice(previousRows,false), ...slice(freshRows,true)]));
+    };
+
     let snapshot;
     if (scope === "substitutions_day") {
       const previous = current.publishedSnapshot
@@ -31715,6 +31743,7 @@ export default function App() {
         // v1892: refresh only load rows referenced by the newly published weeks.
         // This gives implicit streams all peer loadIds without altering unrelated weeks.
         loads:mergePublishedReferencedLoads(previous.loads, (mergedSchedule.instances || []).filter((inst)=>requestedWeeks.includes(Number(inst?._publishedOccurrenceWeek || 0)))),
+        practices:mergePublishedPractices(previous.practices, current.practices, requestedWeeks),
         publishedWeeks: requestedWeeks,
         publicWeekSelectionEnabled:true,
       };
@@ -31741,6 +31770,7 @@ export default function App() {
         // loads referenced by this newly published week.
         schedule:mergedSchedule,
         loads:mergePublishedReferencedLoads(previous.loads, (mergedSchedule.instances || []).filter((inst)=>Number(inst?._publishedOccurrenceWeek || 0) === Number(week))),
+        practices:mergePublishedPractices(previous.practices, current.practices, [week]),
         publishedWeeks:[...new Set([...(previous.publishedWeeks || current.publishedWeeks || []), week])].sort((a,b)=>a-b),
         publicWeekSelectionEnabled:true,
       };
