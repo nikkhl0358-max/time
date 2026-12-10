@@ -1789,6 +1789,7 @@ function canPlace(assignment, instances, rooms, instId, day, period, roomId, ext
   const proposedAssignment = { ...(assignment?.[instId] || {}), day:Number(day), period:Number(period), half:proposedHalf ?? assignment?.[instId]?.half ?? null };
   const proposedVisibleWeeks = dataContext ? visibleWeeksForAssignedOccurrence(dataContext, inst, proposedAssignment) : null;
   if (dataContext && !proposedVisibleWeeks.length) return { ok:false, reason:"На выбранных неделях этот день закрыт, находится вне семестра или перекрыт практикой" };
+  if(dataContext){const hardRoom=reservedRoomConflict(dataContext,inst,day,period,[roomId,extraRoomId],proposedVisibleWeeks);if(hardRoom)return hardRoom;}
   const overlaps = (other, otherAssignment) => {
     if (!other) return false;
     if (!dataContext) return weeksOverlap(other, inst, config);
@@ -3148,7 +3149,7 @@ function generateSchedule(data, prior, perfScope = null) {
     if (!config.semesterStart || !roomId) return false;
     for (const w of weeksOf(inst)) {
       const date = addDays(addDays(mondayOf(config.semesterStart), (w - 1) * 7), day);
-      if (practiceRoomSlots.has(`${date}|${Number(period)}|${roomId}`)) return true;
+      if (reservedRoomAt(data,roomId,date,period,inst)) return true;
     }
     return false;
   }
@@ -18238,6 +18239,8 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
     const targetWeeksArr = explicitWeek ? [Number(explicitWeek)] : (actualWeeksForAssignedDay(inst, day, period).length
       ? actualWeeksForAssignedDay(inst, day, period)
       : weekNumbersForInstance(data.config, inst));
+    const hardRoom=reservedRoomConflict(data,inst,day,period,[roomId],targetWeeksArr);
+    if(hardRoom)return hardRoom;
     const targetWeeks = new Set(targetWeeksArr.map(Number));
     for (const otherRaw0 of sched?.instances || []) {
       const otherRaw = enrichScheduleInstance(otherRaw0);
@@ -19401,7 +19404,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
     const effectiveExtra = extraRoomId ?? sched.assignment[instId]?.extraRoomId ?? null;
     const rawInst = sched.instances.find((i) => i.instId === instId);
     const inst = enrichScheduleInstance(rawInst);
-    const examConflict=assessmentPlacementConflict(data,inst,day,period,[roomId,effectiveExtra],weeklyPlanningMode?scheduleWeek:0);
+    const examConflict=assessmentPlacementConflict(data,inst,day,period,[roomId,effectiveExtra],weeklyPlanningMode&&options.placementScope!=="block"?scheduleWeek:0);
     if(examConflict){setManualError(examConflict.reason);return examConflict;}
     // v1461/v1488: закреплённая аудитория — приоритет автоматики, но не запрет ручного режима.
     const forceManualOverlap = !!manualMode;
@@ -19933,6 +19936,8 @@ ${[...new Set(forceReasons)].join("\n")}
       roomId: raw.format === "remote" ? null : (current.roomId || null),
       extraRoomId: raw.format === "remote" ? null : (current.extraRoomId || null),
     };
+    const hardRoom=reservedRoomConflict(data,selected,day,period,assignmentRoomIds(targetAssignment),[week]);
+    if(hardRoom){setManualError(hardRoom.reason);return hardRoom;}
     const assignment = { ...(sched.assignment || {}), [weekId]:targetAssignment };
     const wasLocked = (sched.locked || []).map(String).includes(oldId);
     const locked = [...new Set([...(sched.locked || []).map(String), weekId])];
@@ -20083,7 +20088,7 @@ ${[...new Set(forceReasons)].join("\n")}
     // исходные allowedRoomIds/roomType и выдавал ложный жёсткий запрет.
     const validationMerged = applyManualRoomOverrideToInst(enrichScheduleInstance(merged), options);
     const validationInstances = [...placeInstances.filter((x)=>!idSet.has(String(x.instId))), validationMerged];
-    const examConflict=assessmentPlacementConflict(data,validationMerged,day,period,[roomId,extraRoomId],weeklyPlanningMode?scheduleWeek:0);
+    const examConflict=assessmentPlacementConflict(data,validationMerged,day,period,[roomId,extraRoomId],weeklyPlanningMode&&options.placementScope!=="block"?scheduleWeek:0);
     if(examConflict){setManualError(examConflict.reason);return examConflict;}
     // v1883: grouped cards from «Не размещено» follow the same hard rule as
     // ordinary drag/drop: the same group/subgroup cannot occupy one slot twice.
@@ -21465,7 +21470,7 @@ th{background:#1E3A5F;color:#ffffff;}
     const rows = assessmentDayIndex.get(`${kind}:${id}:${date}`);
     if (!rows?.length) return null;
     const times = kind === "group" ? groupPeriodTimesForDay(data,id,day,date) : Array.from({length:data.config.periodsPerDay},(_,i)=>periodTimeForDate(data.config,i,date));
-    return rows.filter(row=>assessmentGridPeriod(row,data.config,times)===p).map(row=><button type="button" key={`exam_${row.id}`} className="lesson-chip schedule-assessment-chip" title="Открыть и изменить аттестацию" onClick={e=>{e.stopPropagation();setEditingAssessment(row);}}>
+    return rows.filter(row=>kind==="room"?assessmentOverlapsRange(row,data.config,parsePeriodClockRange(times[p])):assessmentGridPeriod(row,data.config,times)===p).map(row=><button type="button" key={`exam_${row.id}`} className="lesson-chip schedule-assessment-chip" title="Открыть и изменить аттестацию" onClick={e=>{e.stopPropagation();setEditingAssessment(row);}}>
       <span className="lesson-subject">{row.kind || "Аттестация"} · {assessmentTimeLabel(row,data.config)}</span>
       <span className="lesson-subject">{byId(data.subjects,row.subjectId)?.name || "Дисциплина"}</span>
       <span className="lesson-meta"><span>{assessmentGroupNames(row,id=>byId(data.groups,id)?.name).join(", ")}</span><span>{assessmentTeacherIds(row).map(id=>byId(data.teachers,id)?.name).filter(Boolean).join(", ")}</span><span>{assessmentRoomNames(row,id=>byId(data.rooms,id)?.name) || "Без аудитории"}</span></span>
@@ -21903,6 +21908,8 @@ th{background:#1E3A5F;color:#ffffff;}
                     }
                     const teacherPracticeMarks=p===0?teacherPractices:[];
                     const roomPracticeMarks = roomPracticeSlot ? [roomPracticeSlot] : [];
+                    const hardRoomCell=viewKind==="room"&&practiceDate?reservedRoomAt(data,viewId,practiceDate,p):null;
+                    if(hardRoomCell?.kind==="practice"&&!roomPracticeMarks.length)roomPracticeMarks.push({practice:hardRoomCell.entry});
                     const cells = cellFor(day, p);
                     const groupOverlap = viewKind === "group" && viewId ? groupOverlapInfoForSlot(viewId, day, p) : null;
                     if (cells.length === 0) {
@@ -21916,23 +21923,23 @@ th{background:#1E3A5F;color:#ffffff;}
                       const groupSlotBlocked = viewKind === "group" && isGroupTimeSlotBlocked(day, p);
                       const emptyCellPeer = schedulePeerForCell(day, p, null);
                       return (
-                        <td key={day} className={"cell empty" + (manualMode ? " clickable" : "") + (blocked ? " blocked" : "") + (groupDayBlocked ? " group-day-blocked" : "") + (groupDayFrozen ? " group-day-frozen" : "") + (groupSlotBlocked ? " group-slot-blocked" : "") + pendingPotentialClass(day, p, [], viewKind === "group" ? viewId : null) + (dragOverSlot?.day===day && dragOverSlot?.period===p ? " drag-slot" : "")}
+                        <td key={day} className={"cell empty" + (hardRoomCell?" reserved-room-cell":"") + (manualMode ? " clickable" : "") + (blocked ? " blocked" : "") + (groupDayBlocked ? " group-day-blocked" : "") + (groupDayFrozen ? " group-day-frozen" : "") + (groupSlotBlocked ? " group-slot-blocked" : "") + pendingPotentialClass(day, p, [], viewKind === "group" ? viewId : null) + (dragOverSlot?.day===day && dragOverSlot?.period===p ? " drag-slot" : "")}
                           title={emptyCellPeer ? `${emptyCellPeer.name||emptyCellPeer.login||"Коллега"} сейчас работает с этой ячейкой` : groupSlotBlocked ? "Эта пара закрыта для авторасстановки выбранной группы; вручную размещать можно" : groupDayFrozen ? "День заморожен для автогенерации; вручную редактировать можно" : groupDayBlocked ? "День закрыт только для авторасстановки; вручную пары добавлять можно" : blocked ? "Преподаватель отметил это время как недоступное" : undefined}
                           onDragOver={(e)=>{if(manualMode&&(draggingLessonRef.current||draggingUnplaced)){e.preventDefault();e.dataTransfer.dropEffect="move";setDragOverSlot({day,period:p});}}}
                           onDragLeave={()=>{if(dragOverSlot?.day===day&&dragOverSlot?.period===p)setDragOverSlot(null);}}
                           onDrop={(e)=>{if(manualMode&&(draggingLessonRef.current||draggingUnplaced)){handleGridDrop(e,day,p);}}}
-                          onClick={() => manualMode && setPending({ day, period: p })}>
+                          onClick={() => manualMode && !hardRoomCell && setPending({ day, period: p })}>
                           {examCards(viewKind,viewId,day,p)}
                           {emptyCellPeer && <span className="schedule-peer-initials" title={`${emptyCellPeer.name||emptyCellPeer.login||"Коллега"} сейчас работает с этой ячейкой`}>{schedulePeerInitials(emptyCellPeer)}</span>}
                           {!shortenedSlotTime&&customGroupBellTime&&<div className="group-custom-bell-time">🕐 {customGroupBellTime}</div>}
                       {teacherPracticeMarks.map((tp)=><div key={`pr_${tp.id}`} className="lesson-chip practice-chip teacher-practice-mark"><div className="lesson-subject">🧰 Практика · {byId(data.groups,tp.groupId)?.name||""}</div><div className="lesson-meta"><span>{tp.name||`${tp.kind} практика`}</span><span>не блокирует пары</span></div></div>)}
                           {roomPracticeMarks.map((rp)=><div key={`roompr_${rp.practice.id}_${day}_${p}`} className="lesson-chip practice-chip"><div className="lesson-subject">🧰 {rp.practice.name || `${rp.practice.kind} практика`} · {byId(data.groups,rp.practice.groupId)?.name||""}</div><div className="lesson-meta"><span>{byId(data.teachers,rp.practice.teacherId)?.name||""}</span></div></div>)}
-                          {manualMode && <span className="empty-plus">{blocked ? "×" : "+"}</span>}
+                          {manualMode && !hardRoomCell && <span className="empty-plus">{blocked ? "×" : "+"}</span>}
                         </td>
                       );
                     }
                     return (
-                      <td key={day} className={"cell filled" + (manualMode ? " clickable" : "") + (viewKind === "group" && isGroupTimeSlotBlocked(day,p) ? " group-slot-blocked" : "") + (groupOverlap ? " group-overlap-cell" : "") + (cells.length > 1 ? " multi" : "") + (cells.length === 2 && cells.every((c) => Number(c.inst?.subgroup || 0) > 0) && new Set(cells.map((c) => Number(c.inst?.subgroup || 0))).size === 2 ? " subgroup-split" : "") + (cells.some((c)=>c.inst?.halfPair) ? " has-half-pair" : "") + (cells.filter((c)=>c.inst?.halfPair).length===1 ? " half-pair-partial" : cells.filter((c)=>c.inst?.halfPair).length>=2 ? " half-pair-full" : "") + pendingPotentialClass(day, p, cells, viewKind === "group" ? viewId : null) + (dragOverSlot?.day===day && dragOverSlot?.period===p ? " drag-slot" : "")}
+                      <td key={day} className={"cell filled" + (hardRoomCell?" reserved-room-cell":"") + (manualMode ? " clickable" : "") + (viewKind === "group" && isGroupTimeSlotBlocked(day,p) ? " group-slot-blocked" : "") + (groupOverlap ? " group-overlap-cell" : "") + (cells.length > 1 ? " multi" : "") + (cells.length === 2 && cells.every((c) => Number(c.inst?.subgroup || 0) > 0) && new Set(cells.map((c) => Number(c.inst?.subgroup || 0))).size === 2 ? " subgroup-split" : "") + (cells.some((c)=>c.inst?.halfPair) ? " has-half-pair" : "") + (cells.filter((c)=>c.inst?.halfPair).length===1 ? " half-pair-partial" : cells.filter((c)=>c.inst?.halfPair).length>=2 ? " half-pair-full" : "") + pendingPotentialClass(day, p, cells, viewKind === "group" ? viewId : null) + (dragOverSlot?.day===day && dragOverSlot?.period===p ? " drag-slot" : "")}
                         onDragOver={(e)=>{if(manualMode&&(draggingLessonRef.current||draggingUnplaced)){e.preventDefault();e.dataTransfer.dropEffect="move";setDragOverSlot({day,period:p});}}}
                         onDragLeave={()=>{if(dragOverSlot?.day===day&&dragOverSlot?.period===p)setDragOverSlot(null);}}
                         onDrop={(e)=>{if(manualMode&&(draggingLessonRef.current||draggingUnplaced)){handleGridDrop(e,day,p);}}}
@@ -22179,7 +22186,9 @@ th{background:#1E3A5F;color:#ffffff;}
                 <td className="time-col"><div className="period-badge">{p+1}</div><div className="period-time">{data.config.periodTimes[p]||""}</div></td>
                 {activeDayIndices.map((day)=>{
                   const cells=aggregateEntityCellFor(viewKind === "allTeachers" ? "teacher" : "room", entity.id, day, p);
-                  return <td key={day} className={`cell ${cells.length?"filled":"empty"}${cells.length>1?" multi":""}`}>
+                  const hardRoomCell=viewKind==="allRooms"&&weekScope==="week"?reservedRoomAt(data,entity.id,dateForScheduleDay(day),p):null;
+                  return <td key={day} className={`cell ${cells.length?"filled":"empty"}${cells.length>1?" multi":""}${hardRoomCell?" reserved-room-cell":""}`}>
+                    {hardRoomCell?.kind==="practice"&&<div className="lesson-chip practice-chip">🔒 {hardRoomCell.label} · {byId(data.groups,hardRoomCell.entry.groupId)?.name||""}</div>}
                     {examCards(viewKind === "allTeachers" ? "teacher" : "room",entity.id,day,p)}
                     {cells.map((cell)=>{
                       const {subj,type}=lessonLabel(cell.inst,data);
@@ -23127,6 +23136,8 @@ th{background:#1E3A5F;color:#ffffff;}
             }
 
             const roomStatus=(r)=>{
+              const hardRoom=reservedRoomConflict(data,inst,roomPicker.day,roomPicker.period,[r.id],targetWeeksArrBase);
+              if(hardRoom)return {free:false,selectable:false,reserved:true,occupantLabel:`🔒 ${hardRoom.label}`};
               const technicalReason = roomTechnicalReason(r);
               const relevantEntries = pickerRoomOccupantsByKey.get(pickerRoomKey(r.id)) || [];
               if (!relevantEntries.length) {
@@ -23161,9 +23172,10 @@ th{background:#1E3A5F;color:#ffffff;}
               const status=roomStatus(r);
               const {free,occupantLabel,occupiedBy}=status;
               const selectable = status.selectable !== false;
-              return <button key={`${kind}-${r.id}`} className={`room-tile ${free?"free":(status.manualOccupiedRoom||status.sameSubjectTeacherShare||status.sharedGym)?"busy-selectable":"busy"} room-tile-${kind}`}
-                title={status.manualOccupiedRoom ? "Аудитория занята. Нажмите, чтобы справа пересадить занявшую пару в свободный кабинет." : status.sameSubjectTeacherShare ? "Специальное ручное объединение: две группы, один предмет, один преподаватель, одна аудитория. Потребуется явное подтверждение." : status.sharedGym ? "Добавить эту группу второй в тот же спортзал — существующая группа останется на месте" : (!free && occupiedBy ? "Занято другим занятием" : (status.technicalReason || ""))}
+              return <button key={`${kind}-${r.id}`} disabled={!!status.reserved} className={`room-tile ${status.reserved?"reserved-room":free?"free":(status.manualOccupiedRoom||status.sameSubjectTeacherShare||status.sharedGym)?"busy-selectable":"busy"} room-tile-${kind}`}
+                title={status.reserved?occupantLabel:status.manualOccupiedRoom ? "Аудитория занята. Нажмите, чтобы справа пересадить занявшую пару в свободный кабинет." : status.sameSubjectTeacherShare ? "Специальное ручное объединение: две группы, один предмет, один преподаватель, одна аудитория. Потребуется явное подтверждение." : status.sharedGym ? "Добавить эту группу второй в тот же спортзал — существующая группа останется на месте" : (!free && occupiedBy ? "Занято другим занятием" : (status.technicalReason || ""))}
                 onClick={()=>{
+                  if(status.reserved)return;
                   if(!free && !selectable){
                     if(occupiedBy){
                       const occA=sched.assignment?.[occupiedBy];
@@ -23191,6 +23203,7 @@ th{background:#1E3A5F;color:#ffffff;}
                 }}>
                 <div className="room-tile-name"><span className="room-priority-icon">{kind==="dedicated"?"📌":kind==="preferred"?"⭐":""}</span>{r.name}{r.capacity?` · ${r.capacity} мест`:""}</div>
                 <div className="room-tile-status">{occupantLabel}</div>
+                {status.reserved && <div className="room-tile-action">Назначение запрещено</div>}
                 {status.technicalReason && <div className="room-tile-action">⚠ не соответствует типу/оснащению · можно выбрать вручную</div>}
                 {status.sameSubjectTeacherShare && <div className="room-tile-action">⚠ добавить вторую группу совместно</div>}
                 {status.sharedGym && <div className="room-tile-action">＋ поставить второй группой</div>}
@@ -23211,9 +23224,9 @@ th{background:#1E3A5F;color:#ffffff;}
                 {remoteAction}
                 {roomPendingAction}
                 <div className="notice room-picker-weeks-note"><b>Проверяются недели:</b> {roomPickerWeeksLabel || "—"}. Если ставится блок, аудитория проверяется на всех неделях этого блока.</div>
-                <div className="notice manual-room-notice">Ручной режим: можно назначить <b>любую аудиторию любого типа</b>. Несоответствие типу/оснащению и занятость показываются предупреждением, но не скрывают кабинет. Если аудитория занята, видно кем и <b>на какой неделе</b>; перед совместным использованием требуется явное подтверждение.</div>
+                <div className="notice manual-room-notice">Ручной режим: можно назначить <b>любую аудиторию любого типа</b>. Несоответствие типу/оснащению и занятость показываются предупреждением, но не скрывают кабинет. Если аудитория занята обычной парой, видно кем и <b>на какой неделе</b>; перед совместным использованием требуется явное подтверждение. Кабинеты практики и экзаменов заблокированы без исключений.</div>
                 <input className="lists-search room-picker-search" placeholder="Поиск аудитории по номеру / названию…" value={roomSearch} onChange={e=>setRoomSearch(e.target.value)} autoFocus />
-                <div className="room-legend"><span className="dot free" /> свободна <span className="dot busy" /> занята · в ручном режиме можно выбрать и занятую после явного предупреждения</div>
+                <div className="room-legend"><span className="dot free" /> свободна <span className="dot busy" /> занята обычной парой · можно выбрать после предупреждения <span className="dot reserved-room-dot"/> практика / экзамен · назначение запрещено</div>
                 {sortedTypeGroups.map(([typeName,rooms])=><div className="room-section" key={typeName}>
                   <div className="room-section-title">{typeName}</div>
                   <div className="room-grid room-grid-section">{rooms.sort((a,b)=>String(a.name||"").localeCompare(String(b.name||""),"ru",{numeric:true})).map((r)=>renderRoomTile(r, roomIdsEquivalent(data.rooms,r.id,dedicatedRoom?.id)?"dedicated":(isPreferredRoom(r)?"preferred":"other")))}</div>
@@ -23302,9 +23315,10 @@ th{background:#1E3A5F;color:#ffffff;}
                       const current=currentRoomIds.some((rid)=>roomIdsEquivalent(data.rooms,rid,r.id));
                       const occs=occupiedByRoom.get(moveRoomKey(r.id))||[];
                       const tech=swapTechnicalReason(r);
+                      const hardRoom=reservedRoomConflict(data,moveInst,moveA.day,moveA.period,[r.id],weeklyPlanningMode?[Number(scheduleWeek)]:moveWeeksArr);
                       const busy=occs.length>0;
                       const who=busy?occs.slice(0,2).map((x)=>`${instanceGroupNames(data,x.inst).join(", ")||byId(data.groups,x.inst.groupId)?.name||"группа"}${x.weeks?.length?` · нед. ${compactWeekNumbers(x.weeks)}`:""}`).join(" / "):"";
-                      return <button key={`swap-${r.id}`} disabled={current||busy} className={`room-reassign-room ${current?"current":busy?"busy":tech?"warning":"free"}`} title={current?"Текущая аудитория":busy?`Занята: ${who}`:(tech||"Свободна")} onClick={()=>moveToRoom(r)}><b>{r.name}</b><small>{current?"текущая":busy?`занята · ${who}`:tech?`свободна · ⚠ ${tech}`:"свободна"}</small></button>;
+                      return <button key={`swap-${r.id}`} disabled={!!hardRoom||current||busy} className={`room-reassign-room ${hardRoom?"reserved-room":current?"current":busy?"busy":tech?"warning":"free"}`} title={hardRoom?hardRoom.reason:current?"Текущая аудитория":busy?`Занята: ${who}`:(tech||"Свободна")} onClick={()=>moveToRoom(r)}><b>{r.name}</b><small>{hardRoom?`🔒 ${hardRoom.label}`:current?"текущая":busy?`занята · ${who}`:tech?`свободна · ⚠ ${tech}`:"свободна"}</small></button>;
                     })}</div>
                     <div className="room-reassign-footer"><button className="btn ghost sm" onClick={()=>setRoomReassign(null)}>Отмена</button><button className="btn danger sm" onClick={forceUseTarget}>Поставить сюда без перестановки</button></div>
                   </div>;
@@ -26549,8 +26563,39 @@ function assessmentConflicts(data,entry,excludeId){
   for(const g of groups)if(isGroupOnPractice(data,g,date))warnings.push("У группы практика");
   return [...new Set(warnings)];
 }
+// Hard reservation: ordinary lessons cannot override practice or exam rooms.
+function reservedRoomAt(data,roomId,date,period,inst=null){
+  if(!roomId||!date)return null;
+  const groups=inst?streamGroups(inst):[];
+  const day=weekdayOf(date);
+  const ranges=(groups.length?groups:[null]).map(g=>parsePeriodClockRange(g?periodTimeForGroupDay(data,g,day,period,date):periodTimeForDate(data.config,period,date))).filter(Boolean);
+  for(const practice of data.practices||[]){
+    for(const booking of practiceRoomBookings(practice)){
+      if(booking.date!==date||!roomIdsEquivalent(data.rooms,booking.roomId,roomId))continue;
+      const occupied=parsePeriodClockRange(periodTimeForGroupDay(data,practice.groupId,day,Number(booking.period),date));
+      if(Number(booking.period)===Number(period)||occupied&&ranges.some(r=>assessmentIntervalsOverlap([r.start,r.end],[occupied.start,occupied.end])))return {kind:'practice',entry:practice,label:`Практика · ${formatDateDM(date)} · ${Number(booking.period)+1}-я пара`};
+    }
+  }
+  for(const exam of data.interimAssessments||[]){
+    if(exam.date===date&&assessmentRoomIds(exam).some(id=>roomIdsEquivalent(data.rooms,id,roomId))&&(ranges.length?ranges.some(r=>assessmentOverlapsRange(exam,data.config,r)):Number(exam.period)===Number(period)))return {kind:'exam',entry:exam,label:`Аттестация · ${formatDateDM(date)} · ${assessmentTimeLabel(exam,data.config)}`};
+  }
+  return null;
+}
+function reservedRoomConflict(data,inst,day,period,roomIds,weeks){
+  if(!inst||inst.isScheduleEvent||inst.format==='remote'||!data?.config?.semesterStart)return null;
+  for(const week of weeks||weekNumbersForInstance(data.config,inst)){
+    const date=dateForWeekDay(data.config,Number(week),Number(day));
+    for(const roomId of (roomIds||[]).filter(Boolean)){
+      const hit=reservedRoomAt(data,roomId,date,period,inst);
+      if(hit)return {...hit,ok:false,reason:`Аудитория заблокирована: ${hit.label}`};
+    }
+  }
+  return null;
+}
 function assessmentPlacementConflict(data,inst,day,period,roomIds,weekOverride=0){
   if(!inst||!data?.config?.semesterStart)return null;
+  const reserved=reservedRoomConflict(data,inst,day,period,roomIds,weekOverride?[Number(weekOverride)]:undefined);
+  if(reserved)return reserved;
   const rooms=(roomIds||[]).filter(Boolean), groups=streamGroups(inst), teachers=instanceTeacherIds(inst).map(String);
   for(const exam of data.interimAssessments||[]){
     const date=exam.date;
@@ -33101,6 +33146,12 @@ function ConfigPanel({ config, setConfig }) {
 /* ============================== styles ============================== */
 
 const CSS = `
+.room-tile.reserved-room,.room-reassign-room.reserved-room{background:#ffe0b2!important;border:2px solid #e68a21!important;color:#783d08!important;opacity:1!important;cursor:not-allowed!important;}
+.room-tile.reserved-room .room-tile-status,.room-reassign-room.reserved-room small{color:#783d08!important;}
+.room-legend .reserved-room-dot{background:#e68a21!important;}
+.schedule-grid td.reserved-room-cell{background:#ffe0b2!important;box-shadow:inset 0 0 0 1px #e68a21;}
+.schedule-grid td.reserved-room-cell .practice-chip,.schedule-grid td.reserved-room-cell .schedule-assessment-chip{background:#fff0d9!important;border-color:#e68a21!important;color:#783d08!important;}
+
 .schedule-assessment-chip{display:block;width:100%;text-align:left;white-space:normal;overflow-wrap:anywhere;background:#f2ecff!important;border:1px solid #c8b7e8!important;border-left:4px solid #7957ad!important;cursor:pointer;margin-bottom:4px;color:#47336c}.schedule-assessment-chip:hover{background:#e8ddff!important}.schedule-assessment-chip .lesson-subject{display:block}.schedule-assessment-chip .lesson-meta{display:flex;flex-direction:column}
 .attestation-view-switch{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .attestation-form-panel{display:grid;gap:12px;margin:10px 0 16px;padding:16px}
