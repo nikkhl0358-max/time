@@ -6549,6 +6549,52 @@ def _assignment_identity_py(inst, assignment):
     )
 
 
+def _safe_practice_meeting_delete_ids_py(before_schedule, patch):
+    """Allow an explicit full deletion of a practice-meeting event series.
+
+    Ordinary started/past lessons remain immutable. A practice meeting is an
+    administrative, non-educational event, however, and must be removable even
+    after its start time or after its week has been published. The exemption is
+    intentionally limited to deleting every row in one event series: no event
+    or assignment may be added/replaced in the same patch, and both the event
+    rows and their room assignments must be removed together.
+    """
+    if not isinstance(before_schedule, dict) or not isinstance(patch, dict):
+        return set()
+    # This is a deletion-only exception, not a way to rewrite or move a meeting.
+    if (patch.get("instancesSet") or {}) or (patch.get("assignmentSet") or {}):
+        return set()
+    removed = {str(x) for x in (patch.get("instancesRemove") or []) if str(x)}
+    assignment_removed = {str(x) for x in (patch.get("assignmentRemove") or []) if str(x)}
+    if not removed or not assignment_removed:
+        return set()
+
+    by_series = {}
+    for inst in (before_schedule.get("instances") or []):
+        if not isinstance(inst, dict) or inst.get("isScheduleEvent") is not True:
+            continue
+        kind = str(inst.get("eventKind") or "").strip().lower()
+        title = str(inst.get("eventTitle") or "").strip().casefold()
+        is_practice_meeting = (
+            kind == "practice_meeting"
+            or ("собрани" in title and "практик" in title)
+        )
+        if not is_practice_meeting:
+            continue
+        sid = str(inst.get("instId") or "")
+        if not sid:
+            continue
+        series_id = str(inst.get("eventSeriesId") or sid)
+        by_series.setdefault(series_id, set()).add(sid)
+
+    safe = set()
+    for series_ids in by_series.values():
+        # Require the complete multi-period series to be removed atomically.
+        if series_ids and series_ids.issubset(removed) and series_ids.issubset(assignment_removed):
+            safe.update(series_ids)
+    return safe
+
+
 def _safe_started_duplicate_cleanup_ids_py(project, before_schedule, patch, started_ids):
     """Allow deleting ONE proven technical duplicate while a lesson is running.
 
@@ -6845,6 +6891,16 @@ def _schedule_patch_batch_loop():
                         )
                         blocked = [sid for sid in blocked if sid not in safe_duplicate_cleanup_ids]
 
+                        # Practice meetings are administrative events, not lessons.
+                        # Allow an explicit deletion of the complete meeting series
+                        # even when it has already started today or its week is
+                        # published. This does not permit editing/moving the event,
+                        # nor deleting ordinary lessons or only part of a series.
+                        safe_practice_meeting_delete_ids = _safe_practice_meeting_delete_ids_py(
+                            before_schedule, patch
+                        )
+                        blocked = [sid for sid in blocked if sid not in safe_practice_meeting_delete_ids]
+
                         # v1774: an explicit Loads -> Schedule projection may
                         # correct only teacher metadata of an already-started
                         # lesson while preserving its day/period/weeks and all
@@ -6915,7 +6971,11 @@ def _schedule_patch_batch_loop():
                         # explicitly corrected in manual mode, even if it is historical
                         # or its start time has passed. All untouched frozen cells remain
                         # protected exactly as before.
-                        preserve_exceptions = set(safe_trim_ids) | set(manual_override_ids)
+                        preserve_exceptions = (
+                            set(safe_trim_ids)
+                            | set(manual_override_ids)
+                            | set(safe_practice_meeting_delete_ids)
+                        )
                         next_schedule = _preserve_placed_past_schedule_py(project, before_schedule, next_schedule, preserve_exceptions)
                         # v1883: even the fast manual path must pass the slot-local
                         # server overlap barrier. `_schedule_group_overlap_pairs`
