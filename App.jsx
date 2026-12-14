@@ -385,7 +385,7 @@ function compactWeekNumbers(nums = []) {
 }
 function weekNumbersLabel(config, inst) {
   const nums = weekNumbersForInstance(config, inst);
-  const compact = compactWeekNumbers(nums);
+  const compact = compactWeekNumbers(nums.map(w=>config.publicWeekLabels?.[w] ?? w));
   return compact ? `недели: ${compact}` : "недели не назначены";
 }
 
@@ -28292,7 +28292,7 @@ function ReadOnlySchedule({ data, kind, initialViewId = "", initialSpecialtyRout
                 <div className="public-week-nav">
                   <button onClick={() => movePublicWeek(-1)} disabled={publicWeekSelectionEnabled && !publicVisibleWeeks.some((w)=>weekNum && w<weekNum)}>«</button>
                   <span><span className="cal-ico">📅</span> {rangeLabel}</span>
-                  {weekNum && <span className={"week-parity-label " + (weekParity === "odd" ? "odd" : "even")}>{displayWeek(weekNum)}-я неделя · {weekParity === "odd" ? "числитель" : "знаменатель"}</span>}
+                  {weekNum && <span className={"week-parity-label " + (weekParity === "odd" ? "odd" : "even")}>{data.config.publicWeekLabels?.[weekNum] ?? displayWeek(weekNum)}-я неделя · {weekParity === "odd" ? "числитель" : "знаменатель"}</span>}
                   <button className="link-btn" onClick={jumpToPublicCurrentWeek}>{publicWeekSelectionEnabled ? "последняя опубликованная" : "эта неделя"}</button>
                   <button onClick={() => movePublicWeek(1)} disabled={publicWeekSelectionEnabled && !publicVisibleWeeks.some((w)=>weekNum && w>weekNum)}>»</button>
                 </div>
@@ -30186,15 +30186,7 @@ export default function App() {
     }
   }, [loaded]); // eslint-disable-line
 
-  const enterAdmin = async () => {
-    setPwError("");
-    try {
-      const session = await authRequest("session");
-      setPasswordModal(session.setupRequired ? "set" : "enter");
-    } catch (e) {
-      setLoadError(e?.message || "Не удалось загрузить данные для входа");
-    }
-  };
+  const enterAdmin = () => window.location.assign("/admin?chooseSemester=1");
   const exitAdmin = async () => {
     try { await authRequest("logout", {}); }
     catch (error) { setLoadError(error.message); return; }
@@ -32327,7 +32319,6 @@ export default function App() {
 
         {role !== "admin" && (
           <div className="role-bar">
-            <button type="button" className="role-btn" onClick={()=>window.location.assign("/?chooseSemester=1")}>{WORKSPACE_SEMESTER} семестр · выбрать</button>
             {ROLES.map((r) => {
               const Icon = r.icon;
               return (

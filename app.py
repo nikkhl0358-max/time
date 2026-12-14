@@ -3321,6 +3321,92 @@ def _second_public_response(kind):
     return jsonify(_build_public_payload(project,SECOND_SEMESTER_KEY))
 
 
+# Public year is a read-only projection of independent published workspaces.
+def _public_year_requested():
+    return request.args.get("semester") not in ("1", "2")
+
+def _public_year_project():
+    store=load_store()
+    first=store.get(FIRST_SEMESTER_KEY)
+    second=store.get(SECOND_SEMESTER_KEY)
+    if not isinstance(second,dict) or not isinstance(second.get("publishedSnapshot"),dict) or not second.get("publishedAt"):
+        return None
+    if not isinstance(first,dict): return None
+    sources=[]
+    for key,work in ((FIRST_SEMESTER_KEY,first),(SECOND_SEMESTER_KEY,second)):
+        source=_public_source_project(work,key)
+        cfg=source.get("config") or {}
+        try:
+            start=date.fromisoformat(cfg["semesterStart"]); end=date.fromisoformat(cfg["semesterEnd"])
+        except (ValueError,TypeError,KeyError): return None
+        sources.append((work,source,start,end))
+    origin=sources[0][2]-timedelta(days=sources[0][2].weekday())
+    result=copy.deepcopy(sources[0][1]); cfg=result["config"]
+    cfg["semesterEnd"]=max(x[3] for x in sources).isoformat(); cfg["academicWeekOffset"]=0
+    cfg["publicWeekLabels"]={}; cfg["weekParityOverrides"]={}
+    cfg["publicSemesterRanges"]=[]
+    result["publishedWeeks"]=[]; result["publicWeekSelectionEnabled"]=True
+    result["schedule"]={"instances":[],"assignment":{},"locked":[],"unplaced":[]}
+    dictionaries=("specialties","groups","teachers","departments","subjects","lessonTypes","rooms","roomTypes","roomSizes")
+    dated=("practices","substitutions","retakes","interimAssessments","debtLiquidations","attestation","consultations","announcements","calendarExceptions","loads")
+    for k in dictionaries+dated: result[k]=[]
+    for k in ("holidays","shortenedDates","calendarExceptions"): cfg[k]=[]
+    for idx,(work,source,start,end) in enumerate(sources):
+        local=source.get("config") or {}; offset=((start-timedelta(days=start.weekday())-origin).days//7)
+        prefix=f"s{idx+1}:"
+        total=_total_semester_weeks_py(local)
+        allowed=set(range(1,total+1)) if source.get("publicWeekSelectionEnabled") is not True else {int(w) for w in source.get("publishedWeeks") or [] if str(w).isdigit() and 1<=int(w)<=total}
+        if not work.get("publishedAt"): allowed=set()
+        cfg["publicSemesterRanges"].append({"start":start.isoformat(),"end":end.isoformat(),"config":local})
+        for w in allowed:
+            n=w+offset; label=w+17*idx
+            cfg["publicWeekLabels"][str(n)]=label
+            cfg["weekParityOverrides"][str(n)]=(local.get("weekParityOverrides") or {}).get(str(w),"odd" if label%2 else "even")
+            result["publishedWeeks"].append(n)
+        for k in ("holidays","shortenedDates","calendarExceptions"): cfg[k].extend(local.get(k) or [])
+        for k in dictionaries:
+            rows={str(r.get("id")):r for r in result[k] if isinstance(r,dict)}
+            rows.update({str(r.get("id")):r for r in source.get(k) or [] if isinstance(r,dict)})
+            result[k]=list(rows.values())
+        if not allowed: continue
+        def remap(row, own=False):
+            r=copy.deepcopy(row)
+            if not isinstance(r,dict): return r
+            for k in ("instId","sourceInstId","originalInstId","_publishedSourceInstId","loadId"):
+                if r.get(k): r[k]=prefix+str(r[k])
+            if own and r.get("id"): r["id"]=prefix+str(r["id"])
+            if isinstance(r.get("streamParticipants"),list): r["streamParticipants"]=[remap(x) for x in r["streamParticipants"]]
+            return r
+        for k in dated:
+            for row in source.get(k) or []:
+                r=remap(row,True)
+                if isinstance(r,dict) and k=="loads":
+                    r["customWeeks"]=[w+offset for w in _instance_weeks_for_project_py(source,row) if w in allowed]; r["weekPattern"]="custom"
+                result[k].append(r)
+        schedule=source.get("schedule") or {}
+        for inst in schedule.get("instances") or []:
+            weeks=[w+offset for w in _instance_weeks_for_project_py(source,inst) if w in allowed]
+            if not weeks: continue
+            r=remap(inst); r.update(weekPattern="custom",customWeeks=weeks)
+            result["schedule"]["instances"].append(r)
+            iid=str(inst.get("instId") or "")
+            if iid in (schedule.get("assignment") or {}): result["schedule"]["assignment"][r["instId"]]=schedule["assignment"][iid]
+    result["publishedWeeks"]=sorted(set(result["publishedWeeks"]))
+    result["publishedAt"]=max(str(x[0].get("publishedAt") or "") for x in sources)
+    result["publishedBy"]=max(sources,key=lambda x:str(x[0].get("publishedAt") or ""))[0].get("publishedBy")
+    result["_syncMeta"]={"scope":"publication"}
+    result["users"]=[None]*len(first.get("users") or [])
+    result.pop("publishedSnapshot",None)
+    marker="year:"+hashlib.sha1("|".join(_public_marker(x[0]) for x in sources).encode()).hexdigest()
+    return result,marker
+
+def _public_year_payload(kind, year):
+    project,marker=year
+    if kind=="status": return jsonify(publicationStatus="published",publishedAt=project["publishedAt"],publishedBy=project.get("publishedBy"))
+    # Builders expect a publishedSnapshot; provide an in-memory wrapper only.
+    wrapper=dict(project,publishedSnapshot=project)
+    return jsonify(_build_public_index_payload(wrapper) if kind=="index" else _build_public_payload(wrapper))
+
 @app.get("/api/public-control")
 def public_control_status():
     # Tiny endpoint: no project/SQLite read. Used by the admin toggle.
@@ -3343,6 +3429,9 @@ def public_index():
         resp = jsonify(_public_paused_payload())
         resp.headers["Cache-Control"] = "no-store"
         return resp
+    if _public_year_requested():
+        year=_public_year_project()
+        if year: return _public_year_payload("index",year)
     if _second_public_requested():
         return _second_public_response("index")
     """Serve prebuilt public dictionaries without parsing storage.json."""
@@ -3393,6 +3482,9 @@ def public_status():
         resp = jsonify(_public_paused_payload())
         resp.headers["Cache-Control"] = "no-store"
         return resp
+    if _public_year_requested():
+        year=_public_year_project()
+        if year: return _public_year_payload("status",year)
     if _second_public_requested():
         return _second_public_response("status")
     """Tiny fast publication state; hot path never parses the full timetable."""
@@ -3429,7 +3521,10 @@ def public_room_availability():
             raise ValueError("invalid period")
     except (ValueError, TypeError):
         return jsonify({"error": "Некорректная дата или номер пары"}), 400
-    if _second_public_requested():
+    year=_public_year_project() if _public_year_requested() else None
+    if year:
+        project,marker=year
+    elif _second_public_requested():
         second = _second_public_working()
         project = _public_source_project(second, SECOND_SEMESTER_KEY) if second else None
         marker = _public_marker(second) if second else ""
@@ -3565,6 +3660,16 @@ def public_schedule_shard(kind, entity_id):
             scope = "semester"
             week = 0
 
+        if _public_year_requested():
+            year=_public_year_project()
+            if year:
+                project,marker=year
+                rows=project.get({"group":"groups","teacher":"teachers","room":"rooms"}[kind]) or []
+                if not any(str(r.get("id"))==str(entity_id) for r in rows): return jsonify(error="Объект не найден"),404
+                if scope=="week" and week not in project["publishedWeeks"]: return jsonify(error="Неделя не опубликована"),404
+                schedule=_build_public_schedule_shard(project,kind,entity_id)
+                if scope=="week": schedule=_public_schedule_shard_for_week(project,schedule,week)
+                return jsonify(schedule=schedule,dataPatch=_public_entity_data_patch(project,schedule.get("instances") or []),marker=marker,kind=kind,id=str(entity_id),scope=scope,week=week)
         if _second_public_requested():
             working = _second_public_working()
             if not working:
@@ -3648,6 +3753,9 @@ def public_bootstrap():
         resp = jsonify(_public_paused_payload())
         resp.headers["Cache-Control"] = "no-store"
         return resp
+    if _public_year_requested():
+        year=_public_year_project()
+        if year: return _public_year_payload("bootstrap",year)
     if _second_public_requested():
         return _second_public_response("bootstrap")
     """Very fast public payload served from a publication-only sidecar."""

@@ -32,12 +32,12 @@ class AppErrorBoundary extends React.Component {
 
 function SemesterEntry(){
   const params=new URLSearchParams(window.location.search);
-  const choose=params.get('chooseSemester')==='1'||!['1','2'].includes(params.get('semester'));
+  const admin=window.location.pathname==='/admin'||window.location.pathname.startsWith('/admin/')||window.location.hash==='#admin';
+  const choose=admin&&(params.get('chooseSemester')==='1'||!['1','2'].includes(params.get('semester')));
   const [status,setStatus]=React.useState(null), [error,setError]=React.useState('');
   const load=()=>{setError('');semesterStatus().then(setStatus).catch(e=>setError(e.message));};
   React.useEffect(()=>{if(choose)load();},[choose]);
   if(!choose)return <App/>;
-  const admin=window.location.pathname.startsWith('/admin')||window.location.hash==='#admin';
   const target=admin?(window.location.pathname.startsWith('/admin')?window.location.pathname:'/admin'):window.location.pathname;
   return <main style={{minHeight:'100vh',display:'grid',placeItems:'center',padding:24,fontFamily:'system-ui,sans-serif',color:'#173556'}}>
     <section style={{width:'min(100%,720px)',background:'white',border:'1px solid #dedbd1',borderRadius:16,padding:28}}>
