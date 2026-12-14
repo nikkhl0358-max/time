@@ -16774,10 +16774,10 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
     if (!raw?.isScheduleEvent) return;
     const seriesId = String(raw.eventSeriesId || raw.instId);
     const members = (sched.instances || []).filter((x)=>x?.isScheduleEvent && String(x.eventSeriesId || x.instId)===seriesId);
-    if (members.some((x)=>weekNumbersForInstance(data.config, x).map(Number).some((w)=>w < Number(currentWeekGuess || 1) && Number(w)!==1))) {
-      setManualError("Прошедшее мероприятие зафиксировано и не может быть удалено.");
-      return;
-    }
+    // Schedule events (including practice meetings) can be removed even when
+    // their week is published or the event is scheduled for today. The old
+    // week-number guard compared local semester weeks with the academic-year
+    // week offset and incorrectly treated current events as historical.
     const ids = members.map((x)=>String(x.instId));
     const idSet = new Set(ids);
     const instances=(sched.instances||[]).filter((x)=>!idSet.has(String(x.instId)));
@@ -27240,7 +27240,7 @@ function PracticeMeetingPanel({data,set,onCellPatch}) {
     if(!schedule||!onCellPatch){setError("Сначала сформируйте расписание.");return;}
     const d=draft, week=weekNumberOf(data.config.semesterStart,d.date), day=weekdayOf(d.date), start=clockMinutes(d.startTime),end=clockMinutes(d.endTime);
     const old=(schedule.instances||[]).filter(x=>d.seriesId&&x.isScheduleEvent&&(x.eventSeriesId||x.instId)===d.seriesId), oldIds=old.map(x=>x.instId);
-    if(old.some(x=>dateForWeekDay(data.config,x.customWeeks?.[0]||1,schedule.assignment[x.instId]?.day)<todayISO())){setError("Прошедшее собрание зафиксировано.");return;}
+    if(!remove && old.some(x=>dateForWeekDay(data.config,x.customWeeks?.[0]||1,schedule.assignment[x.instId]?.day)<todayISO())){setError("Прошедшее собрание нельзя редактировать. Его можно удалить отдельно.");return;}
     let periods=[]; const issues=new Set(), overlapPeriods=new Set();
     if(!remove){
       if(!d.date||d.date<todayISO()||!weekDayWithinSemester(data.config,week,day)||!data.config.activeDays?.[day]||isNoClassDate(data,d.date)){setError("Выберите рабочую дату текущего семестра не ранее сегодняшнего дня.");return;}
@@ -27288,7 +27288,9 @@ function EventsRegistry({data,set,onCellPatch}) {
   },[schedule,data.config,data.groups,data.teachers,data.rooms]);
   const remove=async(row)=>{
     if(busy||!onCellPatch)return;
-    if(row.dates.some(d=>d<todayISO())){setError("Прошедшее мероприятие зафиксировано.");return;}
+    // Deletion is an explicit administrative action and is allowed for events
+    // on the current date and for already-published dates. The published copy
+    // remains unchanged until the affected week is republished.
     if(!window.confirm(`Удалить «${row.inst.eventTitle||scheduleEventLabel(row.inst)}» из расписания всех участников?`))return;
     const ids=row.members.map(x=>String(x.instId)), idSet=new Set(ids);
     const delta={instancesSet:{},assignmentSet:{},instancesRemove:ids,assignmentRemove:ids,lockedAdd:[],lockedRemove:ids,unplacedAdd:[],unplacedRemove:ids,baseById:Object.fromEntries(row.members.map(x=>[x.instId,{instance:x,assignment:schedule.assignment?.[x.instId]||null,locked:(schedule.locked||[]).includes(x.instId),unplaced:(schedule.unplaced||[]).includes(x.instId)}]))};
@@ -27299,7 +27301,7 @@ function EventsRegistry({data,set,onCellPatch}) {
   return <div className="section"><header className="section-head"><h1>Мероприятия</h1><p>Все мероприятия из рабочего расписания, включая собрания по практике. Одно мероприятие отображается одной строкой, даже если занимает несколько пар. После изменения опубликованной недели опубликуйте её повторно.</p></header>
     <div className="lists-toolbar"><input placeholder="Поиск по названию, группе, преподавателю, аудитории…" value={query} onChange={e=>setQuery(e.target.value)} style={{width:"min(100%, 600px)"}}/><span>Показано: {shown.length} из {rows.length}</span></div>
     {error&&<div className="manual-error" role="alert">{error}</div>}
-    <div className="table-wrap"><table><thead><tr><th>Название / тип</th><th>Дата</th><th>Время</th><th>Группы</th><th>Преподаватели</th><th>Аудитория</th><th>Действия</th></tr></thead><tbody>{shown.map(r=><tr key={r.id}><td><strong>{r.inst.eventTitle||scheduleEventLabel(r.inst)}</strong><div className="muted">{scheduleEventLabel(r.inst)}</div></td><td>{r.dates.map(d=>formatRuDate(d)).join(", ")||"Не размещено"}</td><td>{r.inst.eventStartTime||""}–{r.inst.eventEndTime||""}</td><td>{r.groups.join(", ")||"—"}</td><td>{r.teachers.join(", ")||"—"}</td><td>{r.rooms.join(", ")||"Не назначена"}</td><td><button className="btn danger sm" disabled={busy||r.dates.some(d=>d<todayISO())} onClick={()=>remove(r)}><Trash2 size={14}/> Удалить</button></td></tr>)}</tbody></table>{!shown.length&&<p className="muted">Мероприятия не найдены.</p>}</div></div>;
+    <div className="table-wrap"><table><thead><tr><th>Название / тип</th><th>Дата</th><th>Время</th><th>Группы</th><th>Преподаватели</th><th>Аудитория</th><th>Действия</th></tr></thead><tbody>{shown.map(r=><tr key={r.id}><td><strong>{r.inst.eventTitle||scheduleEventLabel(r.inst)}</strong><div className="muted">{scheduleEventLabel(r.inst)}</div></td><td>{r.dates.map(d=>formatRuDate(d)).join(", ")||"Не размещено"}</td><td>{r.inst.eventStartTime||""}–{r.inst.eventEndTime||""}</td><td>{r.groups.join(", ")||"—"}</td><td>{r.teachers.join(", ")||"—"}</td><td>{r.rooms.join(", ")||"Не назначена"}</td><td><button className="btn danger sm" disabled={busy} onClick={()=>remove(r)}><Trash2 size={14}/> Удалить</button></td></tr>)}</tbody></table>{!shown.length&&<p className="muted">Мероприятия не найдены.</p>}</div></div>;
 }
 
 function PracticesPanel({ data, set, onCellPatch }) {
@@ -32088,14 +32090,21 @@ export default function App() {
   };
   const switchSemester = async (target, create=false) => {
     if(semesterBusy||target===WORKSPACE_SEMESTER&&!create)return;
-    if(generatingRef.current||schedulePatchQueuedRef.current>0||schedulePatchErrorRef.current){setSemesterError("Завершите расчёт и сохранение расписания перед переключением.");return;}
     setSemesterBusy(true);setSemesterError("");
     try {
-      await flushEditorChanges();
-      if(savingRef.current||pendingSaveTabsRef.current.size||schedulePatchErrorRef.current)throw new Error("Есть несохранённые изменения. Сначала сохраните их.");
-      if(dirtyRef.current){await persistSnapshot(latestDataRef.current,undefined,{scopeTab:tab,scheduleGroupId:tab==="schedule"?scheduleRouteGroupIdRef.current:""});}
-      if(dirtyRef.current||schedulePatchErrorRef.current||pendingSaveTabsRef.current.size)throw new Error("Не удалось подтвердить сохранение. Переключение отменено.");
-      if(create){await createSecondSemester(advanceGroupsOnSemester);}
+      if(create){
+        // Creating semester 2 is a separate workspace operation. It copies only
+        // reference lists and configuration from the live editor state; it does
+        // not require a timetable calculation, publication, or a full save.
+        // The server whitelist intentionally excludes schedule/loads/placements.
+        await createSecondSemester(advanceGroupsOnSemester, data || latestDataRef.current);
+      } else {
+        if(generatingRef.current||schedulePatchQueuedRef.current>0||schedulePatchErrorRef.current)throw new Error("Завершите расчёт и сохранение расписания перед переключением.");
+        await flushEditorChanges();
+        if(savingRef.current||pendingSaveTabsRef.current.size||schedulePatchErrorRef.current)throw new Error("Есть несохранённые изменения. Сначала сохраните их.");
+        if(dirtyRef.current){await persistSnapshot(latestDataRef.current,undefined,{scopeTab:tab,scheduleGroupId:tab==="schedule"?scheduleRouteGroupIdRef.current:""});}
+        if(dirtyRef.current||schedulePatchErrorRef.current||pendingSaveTabsRef.current.size)throw new Error("Не удалось подтвердить сохранение. Переключение отменено.");
+      }
       goToSemester(target,"/admin/semester");
     } catch(e){setSemesterError(e?.message||"Не удалось переключить семестр.");setSemesterBusy(false);}
   };
@@ -32434,7 +32443,7 @@ export default function App() {
               <div><h3>2 семестр</h3>{semesterState?.secondExists?<><p>Самостоятельное рабочее пространство.</p><button className="btn primary" disabled={semesterBusy||WORKSPACE_SEMESTER===2} onClick={()=>switchSemester(2)}>{WORKSPACE_SEMESTER===2?"Открыт сейчас":"Открыть 2 семестр"}</button></>:semesterState?<><p>Скопировать постоянные списки, учебные планы и настройки звонков. Нагрузки, даты, расписание и назначения начнутся с чистого листа.</p><label className="new-semester-check"><input type="checkbox" checked={advanceGroupsOnSemester} onChange={e=>setAdvanceGroupsOnSemester(e.target.checked)}/><span>Перевести группы на следующий семестр учебного плана</span></label><button className="btn primary" disabled={semesterBusy||WORKSPACE_SEMESTER!==1} onClick={()=>switchSemester(2,true)}>Создать 2 семестр</button></>:<p>Проверка наличия второго семестра…</p>}</div>
             </div>
             {semesterError&&<div className="manual-error" role="alert">{semesterError}</div>}
-            {semesterBusy&&<p>Сохранение и переключение…</p>}
+            {semesterBusy&&<p>{semesterState?.secondExists?"Переключение семестра…":"Создание второго семестра…"}</p>}
             <div className="modal-actions"><button className="btn ghost" disabled={semesterBusy} onClick={()=>setNewSemesterModal(false)}>Закрыть</button></div>
           </div>
         </Modal>

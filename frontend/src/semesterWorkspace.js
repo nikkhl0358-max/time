@@ -21,8 +21,13 @@ export async function semesterStatus() {
   if(!response.ok) throw new Error('Не удалось получить список семестров');
   return response.json();
 }
-export async function createSecondSemester(advanceGroups=true) {
-  const response=await fetch('/api/semesters/second',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({advanceGroups:!!advanceGroups})});
+export async function createSecondSemester(advanceGroups=true, sourceData=null) {
+  // Send only the reference lists needed to seed semester 2. In-progress
+  // timetable calculations and unsaved schedule placements are deliberately
+  // excluded, so creation never depends on Calculate/Save finishing.
+  const fields=['groups','teachers','departments','specialties','subjects','rooms','lessonTypes','employmentTypes','roomTypes','roomSizes','curriculumPlan','hoursPlan','attestationTypes'];
+  const seedSource=sourceData&&typeof sourceData==='object'?Object.fromEntries(fields.map(key=>[key,Array.isArray(sourceData[key])?sourceData[key]:[]]).concat([['config',sourceData.config&&typeof sourceData.config==='object'?sourceData.config:{}]])):null;
+  const response=await fetch('/api/semesters/second',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({advanceGroups:!!advanceGroups,sourceData:seedSource})});
   const data=await response.json();
   if(!response.ok)throw new Error(data.error||'Не удалось создать второй семестр');
   return data;

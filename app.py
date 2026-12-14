@@ -3286,6 +3286,21 @@ def semester_create_second():
         if isinstance(first,str): first=json.loads(first)
         if not isinstance(first,dict) or not first:
             return jsonify(error="Первый семестр не найден"),409
+        # The editor may seed the new workspace from its current in-memory
+        # reference lists. This avoids requiring a full save or timetable
+        # calculation before semester creation. Only the explicit whitelist
+        # is accepted; schedules, loads, events, publications and users are
+        # always created empty by _second_semester_seed.
+        source=body.get("sourceData")
+        if isinstance(source,dict):
+            seed_source=dict(first)
+            for field in _SEMESTER_LISTS:
+                candidate=source.get(field)
+                if isinstance(candidate,list):
+                    seed_source[field]=candidate
+            if isinstance(source.get("config"),dict):
+                seed_source["config"]=source["config"]
+            first=seed_source
         seed=_second_semester_seed(first,body.get("advanceGroups") is not False)
         # Single INSERT/update of the new key; never replace the first row.
         _save_store_key_fast(SECOND_SEMESTER_KEY,seed,durable=True)
