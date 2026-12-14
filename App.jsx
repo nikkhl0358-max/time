@@ -1,5 +1,6 @@
 /** Интерфейс редактора и публичного расписания; рабочие данные доступны после серверного входа. */
 import { authRequest } from "./auth.js";
+import { WORKSPACE_KEY, WORKSPACE_SEMESTER, workspaceUrl, workspacePush, workspaceReplace, publicWorkspaceUrl, semesterStatus, createSecondSemester, goToSemester } from "./semesterWorkspace.js";
 import { EDITOR_SECTIONS, editorTabSections as baseEditorTabSections, editorMissingSections, setEditorDeferred, editorBootstrapGet, editorHydrate, editorExportDownload } from "./editorTransport.js";
 import { useState, useEffect, useRef, useMemo, useCallback, memo, useDeferredValue, Fragment, startTransition } from "react";
 import Papa from "papaparse";
@@ -144,7 +145,7 @@ function isTeacherUnavailable(teacher, day, period, week = null) {
   const key = slotOf(day, period);
   if (!teacher?.availabilityByParity) return !!teacher?.unavailable?.includes(key);
   if (week != null) {
-    const list = Number(week) % 2 === 0 ? (teacher.unavailableEven || []) : (teacher.unavailableOdd || []);
+    const list = displayWeek(week) % 2 === 0 ? (teacher.unavailableEven || []) : (teacher.unavailableOdd || []);
     return list.includes(key);
   }
   // Без конкретной недели считаем слот полностью закрытым только если он закрыт
@@ -218,7 +219,7 @@ function visibleWeeksForAssignedOccurrence(data, inst, assignment) {
     if (!date || !weekDayWithinSemester(data.config, week, Number(assignment.day))) continue;
     if (isNoClassDate(data, date)) continue;
     if (!instanceAppliesToDate(data.config, inst, date)) continue;
-    if (!isPracticeMeeting(inst) && streamGroups(inst).some((gid) => !!isGroupOnPractice(data, gid, date))) continue;
+    if (!inst?.isScheduleEvent && streamGroups(inst).some((gid) => !!isGroupOnPractice(data, gid, date))) continue;
     out.push(Number(week));
   }
   return [...new Set(out)].sort((a,b)=>a-b);
@@ -229,8 +230,10 @@ function visibleAssignedWeeksOverlap(data, aInst, aAssignment, bInst, bAssignmen
   if (!aWeeks.size) return false;
   return visibleWeeksForAssignedOccurrence(data, bInst, bAssignment).some((w)=>aWeeks.has(Number(w)));
 }
+// Week indices remain local for storage and date arithmetic.
+const displayWeek = n => Number(n) > 0 ? Number(n) + (WORKSPACE_SEMESTER === 2 ? 17 : 0) : n;
 function defaultParityForWeek(n) {
-  return n % 2 === 1 ? "odd" : "even";
+  return displayWeek(n) % 2 === 1 ? "odd" : "even";
 }
 function weekParityOf(semesterStart, dateStr) {
   const n = weekNumberOf(semesterStart, dateStr);
@@ -375,7 +378,7 @@ function compactWeekNumbers(nums = []) {
   for (let i = 1; i <= xs.length; i++) {
     const cur = xs[i];
     if (cur === prev + 1) { prev = cur; continue; }
-    parts.push(start === prev ? `${start}` : `${start}–${prev}`);
+    parts.push(start === prev ? `${displayWeek(start)}` : `${displayWeek(start)}–${displayWeek(prev)}`);
     start = cur; prev = cur;
   }
   return parts.join(", ");
@@ -647,7 +650,7 @@ function normalizePublicStoredData(raw) {
 
 function normalizeStoredData(raw) {
   const data = raw || {};
-  const config = data.config || {};
+  const config = {...(data.config || {}), academicWeekOffset: WORKSPACE_SEMESTER === 2 ? 17 : 0};
   const total = totalSemesterWeeks(config);
   const normalizeLoad = (load) => {
     const baseRaw = { twoRooms: false, mandatoryRemoteAssemblies: 0, remotePercent: 0, ...load, customWeeks: [], weeklyPairs: { ...(load.weeklyPairs || {}) } };
@@ -3879,7 +3882,7 @@ function generateSchedule(data, prior, perfScope = null) {
   const teacherAvailabilityCache = new Map();
   function teacherAvailabilityProfile(inst) {
     if (inst.isVacancyTeacher) return { slots: activeDays.length * periodsPerDay + 1000, days: activeDays.length + 1000, closedDays: 0 };
-    const parityKey = [...new Set((inst.weeks || []).map((w) => Number(w) % 2 ? "o" : "e"))].sort().join("") || "all";
+    const parityKey = [...new Set((inst.weeks || []).map((w) => displayWeek(w) % 2 ? "o" : "e"))].sort().join("") || "all";
     const key = `${inst.teacherId || `vacancy:${inst.instId}`}|${parityKey}`;
     if (teacherAvailabilityCache.has(key)) return teacherAvailabilityCache.get(key);
     const teacher = teacherById[inst.teacherId];
@@ -8489,7 +8492,7 @@ function LoadsPanel({ data, set, openStreamLoadId = "", onStreamRequestHandled =
 
     const graphHeaders = [
       "ID нагрузки", "Группа", "Дисциплина", "Преподаватель", "Вид занятия", "Подгруппа",
-      ...Array.from({ length: exportWeeks }, (_, i) => `Неделя ${i + 1}`), "Всего пар", "Всего ак.ч.",
+      ...Array.from({ length: exportWeeks }, (_, i) => `Неделя ${displayWeek(i + 1)}`), "Всего пар", "Всего ак.ч.",
     ];
     const graphRows = loads.map((l) => {
       const values = Array.from({ length: exportWeeks }, (_, i) => Number(l.weeklyPairs?.[i + 1]) || "");
@@ -9172,7 +9175,7 @@ function LoadsPanel({ data, set, openStreamLoadId = "", onStreamRequestHandled =
                     return (
                       <button key={n} className={"week-chip" + (parity === "odd" ? " odd" : " even") + (on ? " selected" : "")}
                         onClick={() => toggle(n)}>
-                        <span className="week-chip-num">{n}</span>
+                        <span className="week-chip-num">{displayWeek(n)}</span>
                         <span className="week-chip-label">{on ? "выбрана" : parity === "odd" ? "числ." : "знам."}</span>
                       </button>
                     );
@@ -10443,10 +10446,10 @@ function GraphsPanel({ data, set, onPersistNow, activeUsers = [], currentUser = 
       // Сервер читает канонический снимок из storage, поэтому большой проект не
       // передаётся повторно в POST и не упирается в лимит тела запроса.
       if (onPersistNow) await onPersistNow();
-      else await storageSet("schedule-data-v2", JSON.stringify({ ...data, loads }));
+      else await storageSet(WORKSPACE_KEY, JSON.stringify({ ...data, loads }));
       setImportMsg("Автографик группы рассчитывается на сервере…");
       const started = await serverAutoGraphStart({
-        storageKey: "schedule-data-v2",
+        storageKey: WORKSPACE_KEY,
         groupId: targetId,
         overloadMode,
         overloadTolerance,
@@ -10595,7 +10598,7 @@ function GraphsPanel({ data, set, onPersistNow, activeUsers = [], currentUser = 
     return formatPairUnits(n);
   };
 
-  const excelHeaders = ["ID нагрузки", "Группа", "Дисциплина", "Преподаватель", "Вид занятия", "Подгруппа", ...Array.from({length:totalWeeks},(_,i)=>`Неделя ${i+1}`)];
+  const excelHeaders = ["ID нагрузки", "Группа", "Дисциплина", "Преподаватель", "Вид занятия", "Подгруппа", ...Array.from({length:totalWeeks},(_,i)=>`Неделя ${displayWeek(i+1)}`)];
   const excelRows = (rows, includeValues) => rows.map((l) => [
     l.id,
     groupIdsForLoad(l).map((id)=>byId(groups,id)?.name||"").join(" + "),
@@ -10625,7 +10628,7 @@ function GraphsPanel({ data, set, onPersistNow, activeUsers = [], currentUser = 
         const wp = {};
         for (let w=1; w<=totalWeeks; w++) {
           if (practiceBlocksLoadWeek(l,w)) continue;
-          const key = Object.keys(row).find((k)=>k.trim().toLowerCase()===`неделя ${w}`);
+          const key = Object.keys(row).find((k)=>k.trim().toLowerCase()===`неделя ${displayWeek(w)}`);
           const n = Number(key ? row[key] : 0);
           if (n > 0) wp[w] = n;
         }
@@ -10693,10 +10696,10 @@ function GraphsPanel({ data, set, onPersistNow, activeUsers = [], currentUser = 
       {smartGraphResult.problems.length > 0 && <details className="smart-result-details"><summary>Показать причины ({smartGraphResult.problems.length})</summary><div className="smart-result-problems">{smartGraphResult.problems.map((p,i)=><div key={i}>{p}</div>)}</div></details>}
     </div>}
     {totalWeeks===0 ? <div className="notice">Сначала задайте даты семестра во вкладке «Семестр».</div> : !graphHasSelection ? <div className="notice">{viewMode==="filter" ? "Выберите одну или несколько групп и/или преподавателя." : <>Нет доступных вариантов для просмотра по {modeLabel}.</>}</div> : (graphTargetPending || graphFilterPending) ? <div className="notice graph-target-loading"><Loader2 size={16} className="spin"/> Загружаю график…</div> : selectedLoads.length===0 ? <div className="notice">По выбранным фильтрам нагрузка не найдена.</div> : <>
-      <div className="grid-wrap graphs-scroll"><table className="schedule-grid graphs-table"><thead><tr><th className="time-col">Дисциплина / нагрузка</th>{Array.from({length:totalWeeks}).map((_,i)=>{const n=i+1,par=parityForWeekNumber(config,n),cap=viewMode==="group"&&targetId?groupWeekCapacity(targetId,n):null;return <th key={n} className={`${par==="odd"?"gw-odd":"gw-even"}${cap?.overPairs?" graphs-week-over-head":""}${cap?.partialPractice?" graphs-week-partial-practice-head":""}${cap?.fullPractice?" graphs-week-full-practice-head":""}`} title={cap?.practiceBlockedDays?`Практика или экзаменационная неделя занимает ${cap.practiceBlockedDays} из ${cap.nominalDays} учебных дней. Доступно для занятий: ${cap.days}. Недельный лимит уменьшен до ${cap.capacityPairs*2} ак.ч.`:""}><div>{n}</div><small>{par==="odd"?"чис.":"знам."}</small><div className="graphs-week-hours-head">{weekHourTotals[i]} ч.{cap?` / ${cap.capacityPairs*2}`:""}</div>{cap?.partialPractice?<small className="graphs-partial-practice-label">ПР частично</small>:cap?.fullPractice?<small className="graphs-partial-practice-label">{isGroupExamWeek(data,targetId,n)?"ЭКЗ":"ПР"}</small>:null}</th>})}<th>Всего</th><th>Часы</th><th>Расстановка</th></tr></thead>
+      <div className="grid-wrap graphs-scroll"><table className="schedule-grid graphs-table"><thead><tr><th className="time-col">Дисциплина / нагрузка</th>{Array.from({length:totalWeeks}).map((_,i)=>{const n=i+1,par=parityForWeekNumber(config,n),cap=viewMode==="group"&&targetId?groupWeekCapacity(targetId,n):null;return <th key={n} className={`${par==="odd"?"gw-odd":"gw-even"}${cap?.overPairs?" graphs-week-over-head":""}${cap?.partialPractice?" graphs-week-partial-practice-head":""}${cap?.fullPractice?" graphs-week-full-practice-head":""}`} title={cap?.practiceBlockedDays?`Практика или экзаменационная неделя занимает ${cap.practiceBlockedDays} из ${cap.nominalDays} учебных дней. Доступно для занятий: ${cap.days}. Недельный лимит уменьшен до ${cap.capacityPairs*2} ак.ч.`:""}><div>{displayWeek(n)}</div><small>{par==="odd"?"чис.":"знам."}</small><div className="graphs-week-hours-head">{weekHourTotals[i]} ч.{cap?` / ${cap.capacityPairs*2}`:""}</div>{cap?.partialPractice?<small className="graphs-partial-practice-label">ПР частично</small>:cap?.fullPractice?<small className="graphs-partial-practice-label">{isGroupExamWeek(data,targetId,n)?"ЭКЗ":"ПР"}</small>:null}</th>})}<th>Всего</th><th>Часы</th><th>Расстановка</th></tr></thead>
       <tbody>{selectedLoads.map((l)=>{const over=overloadInfo(l),pairs=rowTotalPairs(l),limit=autoPairLimit(l),remaining=remainingLoadInfo(l);const loadStatusClass=remaining ? (remaining.remainingPairs < 0 ? "graph-load-row-over" : remaining.remainingPairs > 0 ? "graph-load-row-partial" : "graph-load-row-done") : "";const locked=graphRowLocked(l);return <tr key={l.id} className={`${over.length?"hours-over-row":""} ${loadStatusClass} ${locked?"graph-row-locked":""}`.trim()}>
         <td className="time-col graphs-row-label"><div className="graphs-subject">{byId(subjects,l.subjectId)?.name||"—"}</div><div className="graphs-meta">{rowContext(l)}</div>{scarcityBadge(l)}{limit==null&&<div className="remote-note">Авто недоступно: часы не найдены в учебном плане.</div>}{over.length>0&&<div className="remote-warn">⚠️ Перебор часов: {over.join("; ")}</div>}</td>
-        {Array.from({length:totalWeeks}).map((_,i)=>{const w=i+1,p=practiceForLoadWeek(l,w),exam=examBlocksLoadWeek(l,w),cellValue=effectiveCellValue(l,w),peer=graphPeerForCell(l,w),peerInfo=graphPeerHoursInfo(l,w);const practiceTitle=p?(p.fullWeek?`Практика занимает всю доступную учебную неделю. Обычные пары не ставятся.`:`Практика занимает ${p.blockedDays} из ${p.totalDays} доступных учебных дней. Осталось ${p.availableDays} дн. для обычных занятий; недельный лимит уменьшен.`):"";return <td key={w} className={`graphs-cell ${parityForWeekNumber(config,w)==="odd"?"gw-odd-cell":"gw-even-cell"}${exam?" exam-week-cell":""}${p?.fullWeek?" practice-week-cell":p?.partial?" practice-week-partial-cell":""}${peer?" graph-cell-peer-editing":""}`} title={practiceTitle||peer?practiceTitle||`${peer.name||peer.login||"Коллега"} сейчас редактирует эту ячейку`:exam?"Экзаменационная неделя. Обычные занятия не планируются.":graphCellHint(cellValue)}>{exam?<div className="practice-week-mark exam-week-mark">ЭКЗ</div>:p?<div className="practice-week-mark">{p.fullWeek?"ПР":"ПР част."}</div>:null}{peer&&<span className="graph-peer-initials" title={`${peer.name||peer.login||"Коллега"} сейчас редактирует`}>{graphPeerInitials(peer)}</span>}<GraphCellNumberInput disabled={exam || !!p?.fullWeek || locked} value={cellValue} onFocus={()=>announceGraphEditing(l,w,true)} onBlur={()=>announceGraphEditing(l,w,false)} onCommit={(next)=>setCell(l.id,w,next)}/>{peerInfo&&<div className="graphs-meta graph-cell-links" title={[...peerInfo.own,...peerInfo.remote].map((x)=>`${x.full}: ${String(x.weekValue).replace('.', ',')} пар на ${w}-й неделе`).join(" · ")}>{peerInfo.own.map((x)=><span key={`own-${x.id}`} className="graph-cell-link-own">{x.short} — {String(x.weekValue).replace('.', ',')}</span>)}{peerInfo.remote.map((x)=><span key={`remote-${x.id}`} className="graph-cell-link-remote">{x.short} — {String(x.weekValue).replace('.', ',')}</span>)}</div>}</td>})}
+        {Array.from({length:totalWeeks}).map((_,i)=>{const w=i+1,p=practiceForLoadWeek(l,w),exam=examBlocksLoadWeek(l,w),cellValue=effectiveCellValue(l,w),peer=graphPeerForCell(l,w),peerInfo=graphPeerHoursInfo(l,w);const practiceTitle=p?(p.fullWeek?`Практика занимает всю доступную учебную неделю. Обычные пары не ставятся.`:`Практика занимает ${p.blockedDays} из ${p.totalDays} доступных учебных дней. Осталось ${p.availableDays} дн. для обычных занятий; недельный лимит уменьшен.`):"";return <td key={w} className={`graphs-cell ${parityForWeekNumber(config,w)==="odd"?"gw-odd-cell":"gw-even-cell"}${exam?" exam-week-cell":""}${p?.fullWeek?" practice-week-cell":p?.partial?" practice-week-partial-cell":""}${peer?" graph-cell-peer-editing":""}`} title={practiceTitle||peer?practiceTitle||`${peer.name||peer.login||"Коллега"} сейчас редактирует эту ячейку`:exam?"Экзаменационная неделя. Обычные занятия не планируются.":graphCellHint(cellValue)}>{exam?<div className="practice-week-mark exam-week-mark">ЭКЗ</div>:p?<div className="practice-week-mark">{p.fullWeek?"ПР":"ПР част."}</div>:null}{peer&&<span className="graph-peer-initials" title={`${peer.name||peer.login||"Коллега"} сейчас редактирует`}>{graphPeerInitials(peer)}</span>}<GraphCellNumberInput disabled={exam || !!p?.fullWeek || locked} value={cellValue} onFocus={()=>announceGraphEditing(l,w,true)} onBlur={()=>announceGraphEditing(l,w,false)} onCommit={(next)=>setCell(l.id,w,next)}/>{peerInfo&&<div className="graphs-meta graph-cell-links" title={[...peerInfo.own,...peerInfo.remote].map((x)=>`${x.full}: ${String(x.weekValue).replace('.', ',')} пар на ${displayWeek(w)}-й неделе`).join(" · ")}>{peerInfo.own.map((x)=><span key={`own-${x.id}`} className="graph-cell-link-own">{x.short} — {String(x.weekValue).replace('.', ',')}</span>)}{peerInfo.remote.map((x)=><span key={`remote-${x.id}`} className="graph-cell-link-remote">{x.short} — {String(x.weekValue).replace('.', ',')}</span>)}</div>}</td>})}
         <td className="graphs-total">{String(pairs).replace('.', ',')} пар</td><td className={over.length?"hours-over":""}>{String(pairs*2).replace('.', ',')} ак.ч.</td>
         <td className="graph-row-actions">
           <div className={`graph-mode-badge graph-mode-${graphModeOf(l)}`}>
@@ -11140,7 +11143,7 @@ function GroupGraphQuickModal({ data, groupId, currentWeek = 1, setGraphLoads, o
         <b>Редактирование без выхода из расписания</b>
         <span>Изменения применятся только после нажатия «Сохранить». Новые требования появятся в «Неразмещённых»; уже стоящие пары вне нового графика будут отмечены.</span>
       </div>
-      {currentWeek > 0 && <span className="week-mode-badge">Открыта неделя {currentWeek}</span>}
+      {currentWeek > 0 && <span className="week-mode-badge">Открыта неделя {displayWeek(currentWeek)}</span>}
     </div>
     <div className="group-graph-quick-navigation">
       <button type="button" className="btn ghost sm" disabled={saving || browseGroups.length < 2} onClick={() => changeQuickGroup(-1)} aria-label="Предыдущая группа"><ChevronLeft size={16}/> Предыдущая</button>
@@ -11150,7 +11153,7 @@ function GroupGraphQuickModal({ data, groupId, currentWeek = 1, setGraphLoads, o
     {totalWeeks <= 0 ? <div className="notice">Сначала задайте даты семестра.</div> : rows.length === 0 ? <div className="notice">Для группы нет строк нагрузки.</div> :
       <div className="group-graph-quick-scroll">
         <table className="schedule-grid graphs-table group-graph-quick-table">
-          <thead><tr><th className="time-col">Дисциплина / нагрузка</th>{Array.from({length: totalWeeks}, (_, i) => i + 1).map((w) => <th key={w} className={`${parityForWeekNumber(data.config,w)==="odd"?"gw-odd":"gw-even"}${Number(w)===Number(currentWeek)?" graph-current-week":""}`}><div>{w}</div><small>{parityForWeekNumber(data.config,w)==="odd"?"чис.":"знам."}</small></th>)}<th>Всего</th></tr></thead>
+          <thead><tr><th className="time-col">Дисциплина / нагрузка</th>{Array.from({length: totalWeeks}, (_, i) => i + 1).map((w) => <th key={w} className={`${parityForWeekNumber(data.config,w)==="odd"?"gw-odd":"gw-even"}${Number(w)===Number(currentWeek)?" graph-current-week":""}`}><div>{displayWeek(w)}</div><small>{parityForWeekNumber(data.config,w)==="odd"?"чис.":"знам."}</small></th>)}<th>Всего</th></tr></thead>
           <tbody>{rows.map((load) => {
             const subject = subjectById.get(String(load.subjectId))?.name || "—";
             const teacher = teacherById.get(String(load.teacherId))?.name || "—";
@@ -11235,7 +11238,7 @@ function ScheduleEventModal({ initialDraft, groups, teachers, rooms, totalWeeks,
       <div className="event-editor-grid">
         <label className="field"><span>Неделя</span><select value={draft.week} onChange={(e)=>update("week",Number(e.target.value))}>
           {!availableWeeks.includes(Number(draft.week)) && <option value={draft.week}>Неделя {draft.week}</option>}
-          {availableWeeks.map((w)=><option key={w} value={w}>Неделя {w}</option>)}
+          {availableWeeks.map((w)=><option key={w} value={w}>Неделя {displayWeek(w)}</option>)}
         </select></label>
         <label className="field"><span>День</span><select value={draft.day} onChange={(e)=>update("day",Number(e.target.value))}>
           {activeDays.map((d)=><option key={d} value={d}>{DAY_LABELS_FULL[d]}</option>)}
@@ -13270,7 +13273,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
     setServerUnplacedDiag((m)=>({...m,[key]:{loading:true}}));
     try {
       const diagnosticWeeks = weeklyPlanningMode ? [Number(scheduleWeek)] : weekNumbersForInstance(data.config, inst);
-      const res = await fetch('/api/schedule/options', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({storageKey:'schedule-data-v2', instIds:ids, weeks:diagnosticWeeks})});
+      const res = await fetch('/api/schedule/options', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({storageKey:WORKSPACE_KEY, instIds:ids, weeks:diagnosticWeeks})});
       const body = await res.json();
       if (!res.ok) throw new Error(body?.error || 'Не удалось рассчитать варианты');
       setServerUnplacedDiag((m)=>({...m,[key]:body.result || {tested:0,reasons:[],options:[],optionCount:0}}));
@@ -13585,7 +13588,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
         if (date < data.config.semesterStart || date > data.config.semesterEnd) continue;
         if (isNoClassDate(data, date)) continue;
         if (!instanceAppliesToDate(data.config, inst, date)) continue;
-        if (!isPracticeMeeting(inst) && streamGroups(inst).some((gid) => isGroupOnPractice(data, gid, date))) continue;
+        if (!inst?.isScheduleEvent && streamGroups(inst).some((gid) => isGroupOnPractice(data, gid, date))) continue;
         const participantSig = (inst.streamParticipants || []).map((p)=>`${String(p?.groupId||"")}:${Number(p?.subgroup||0)}:${String(p?.loadId||"")}`).sort().join(",");
         const groupSig = [...new Set(streamGroups(inst).map(String))].sort().join(",");
         const teacherSig = instanceTeacherIds(inst).sort().join(",");
@@ -14564,7 +14567,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
   // но assignment продолжал жить в storage: занятие исчезало из «Не размещено»,
   // а окно «Добавить подгруппу» сообщало фантомное «сейчас: Пн, 2 пара».
   const assignmentPracticeConflictForWeek = (inst, assignment, week) => {
-    if (!inst || isPracticeMeeting(inst) || !assignment || !data.config.semesterStart || !week) return null;
+    if (!inst || inst.isScheduleEvent || !assignment || !data.config.semesterStart || !week) return null;
     const weeks = weekNumbersForInstance(data.config, inst).map(Number);
     if (!weeks.includes(Number(week))) return null;
     const date = addDays(addDays(mondayOf(data.config.semesterStart), (Number(week) - 1) * 7), Number(assignment.day));
@@ -14882,7 +14885,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
     }
     const collisions = [...buckets.values()].filter((x)=>new Set(x.rows.map((r)=>r.id)).size > 1);
     if (!collisions.length) {
-      window.alert(`На ${week}-й неделе совпадающих публичных пар не обнаружено. Проверка не изменяла расписание.`);
+      window.alert(`На ${displayWeek(week)}-й неделе совпадающих публичных пар не обнаружено. Проверка не изменяла расписание.`);
       return;
     }
     const lines = collisions.slice(0,12).map((x)=>{
@@ -14894,7 +14897,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
       const rooms=[...new Set(x.rows.map((r)=>r.room).filter(Boolean))];
       return `${group}, ${DAY_LABELS_FULL[x.day] || 'день'}, ${Number(x.period)+1}-я: ${subj} · ${teacher}\n  ${ids.length} карточки: ${ids.join(', ')}${rooms.length>1 ? `\n  ⚠ Кабинеты расходятся: ${rooms.join(' / ')}` : ''}${differentScopes ? '\n  ⚠ Разный состав потоков — вручную проверить участников.' : '\n  Одинаковый состав — вероятная техническая копия.'}`;
     });
-    window.alert(`Совпадения в публичном расписании, неделя ${week}: ${collisions.length}.\n\n${lines.join('\n\n')}${collisions.length>12?'\n\n…и другие совпадения':''}\n\nЭто только диагностика: ничего не удалено и не переставлено.`);
+    window.alert(`Совпадения в публичном расписании, неделя ${displayWeek(week)}: ${collisions.length}.\n\n${lines.join('\n\n')}${collisions.length>12?'\n\n…и другие совпадения':''}\n\nЭто только диагностика: ничего не удалено и не переставлено.`);
   };
 
   // v1765: безопасное восстановление того, что ЕСТЬ в недельном графике,
@@ -15781,7 +15784,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
       targetWeeks=Array.from({length:total},(_,i)=>i+1).filter((w)=>w>srcWeek && defaultParityForWeek(w)===parity);
     } else {
       const suggested=Math.min(total,srcWeek+2);
-      const raw=window.prompt(`На какую неделю повторить расписание ${srcWeek}-й недели?`,String(suggested));
+      const raw=window.prompt(`На какую неделю повторить расписание ${displayWeek(srcWeek)}-й недели?`,String(suggested));
       if(raw==null)return {ok:false,reason:"Отменено"};
       const w=Math.floor(Number(raw));
       if(!Number.isFinite(w)||w<1||w>total){setManualError(`Укажите неделю от 1 до ${total}.`);return {ok:false,reason:"Некорректная неделя"};}
@@ -15833,7 +15836,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
         });
       }
     }
-    if(!sourceLayout.size){setManualError(`На ${srcWeek}-й неделе у выбранной группы нет размещённых учебных пар.`);return {ok:false,reason:"Нет пар"};}
+    if(!sourceLayout.size){setManualError(`На ${displayWeek(srcWeek)}-й неделе у выбранной группы нет размещённых учебных пар.`);return {ok:false,reason:"Нет пар"};}
 
     const graphKeysForTarget=(week)=>[...canonicalGraphRequirementKeys].filter((key)=>{
       const [loadId,weekRaw]=String(key).split("|");
@@ -16000,11 +16003,11 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
         return {ok:false,reason:"Ничего не изменено"};
       }
 
-      const label=targetMode==="sameParity"?`на следующие ${defaultParityForWeek(srcWeek)==="odd"?"нечётные":"чётные"} недели`:`на ${targetWeeks[0]}-ю неделю`;
-      if(!window.confirm(`Повторить ${srcWeek}-ю неделю ${label}?\n\nБудет изменено недель: ${appliedWeeks}. Размещено пар: ${placedCount}.${unmatchedCount?` Дополнительных требований целевой недели без позиции в исходной: ${unmatchedCount}.`:""}${offGraphCopiedCount?` Пар из исходной недели, которых нет в графике целевой: ${offGraphCopiedCount} — они всё равно будут сохранены как ручные.`:""}\n\nКопирование делает точный снимок исходной недели. Конфликты и расхождения с графиком не блокируют перенос.`)) return {ok:false,reason:"Отменено"};
+      const label=targetMode==="sameParity"?`на следующие ${defaultParityForWeek(srcWeek)==="odd"?"нечётные":"чётные"} недели`:`на ${displayWeek(targetWeeks[0])}-ю неделю`;
+      if(!window.confirm(`Повторить ${displayWeek(srcWeek)}-ю неделю ${label}?\n\nБудет изменено недель: ${appliedWeeks}. Размещено пар: ${placedCount}.${unmatchedCount?` Дополнительных требований целевой недели без позиции в исходной: ${unmatchedCount}.`:""}${offGraphCopiedCount?` Пар из исходной недели, которых нет в графике целевой: ${offGraphCopiedCount} — они всё равно будут сохранены как ручные.`:""}\n\nКопирование делает точный снимок исходной недели. Конфликты и расхождения с графиком не блокируют перенос.`)) return {ok:false,reason:"Отменено"};
 
       const next={...sourceSchedule,instances,assignment,unplaced:[...unplaced],locked:[...locked],stats:{...(sourceSchedule.stats||{}),placed:instances.reduce((sum,i)=>sum+(assignment[i.instId]?(i.halfPair?0.5:1):0),0),conflicts:[...unplaced].length,...scheduleManualGapMetrics(assignment)}};
-      setManualError(`Сохраняю точную копию ${srcWeek}-й недели…`);
+      setManualError(`Сохраняю точную копию ${displayWeek(srcWeek)}-й недели…`);
       const diff=buildAtomicScheduleDiff(sourceSchedule,next,{
         reason:"week-copy-exact-snapshot-v1882",
         ...(copyPastTrimIds.size ? {pastTrimIds:[...copyPastTrimIds]} : {}),
@@ -16013,7 +16016,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
       const saveResult=await updateSchedule(next,diff);
       if(!saveResult?.ok)return {ok:false,reason:"Сервер не подтвердил сохранение"};
       setPending(null);setInspecting(null);
-      setManualError(`✓ ${srcWeek}-я неделя скопирована точным снимком. Изменено недель: ${appliedWeeks}, размещено пар: ${placedCount}.`);
+      setManualError(`✓ ${displayWeek(srcWeek)}-я неделя скопирована точным снимком. Изменено недель: ${appliedWeeks}, размещено пар: ${placedCount}.`);
       return {ok:true};
     } finally {
       bulkWeekOperationRef.current=false;
@@ -16239,7 +16242,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
       return `${g} · ${subj} · ${a?`${Number(a.day)+1}-й день, ${Number(a.period)+1}-я пара`:'не размещено'} · ${r.id}`;
     }).concat(graphExcess.removable.slice(0,10).map(r=>`${r.kind} · ${r.key} · ${r.id}`)).join('\n');
     const placedCount=found.removable.filter(r=>r.placed).length;
-    const notice=`Неделя ${w}: подтверждённых точных копий: ${found.removable.length} (размещённых: ${placedCount}).`+
+    const notice=`Неделя ${displayWeek(w)}: подтверждённых точных копий: ${found.removable.length} (размещённых: ${placedCount}).`+
       `\nДополнительных неназначенных технических записей сверх количества графика: ${graphExcess.removable.length}.`+
       `\nВсего предложено к удалению: ${safeIds.size}.`+
       `\nНеоднозначных совпадений: ${found.review.length + graphExcess.review.length}; прочих превышений: ${graphExcess.stillExcess.length} — они НЕ удаляются.`+
@@ -16289,7 +16292,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
       if (!diff)throw new Error('Изменений для сохранения нет.');
       const result=await updateSchedule(next,diff);
       if (!result?.ok)throw new Error('Сервер не подтвердил сохранение.');
-      setManualError(`✓ На ${w}-й неделе удалено ${ids.size} подтверждённых повторных копий. Другие недели сохранены.`);
+      setManualError(`✓ На ${displayWeek(w)}-й неделе удалено ${ids.size} подтверждённых повторных копий. Другие недели сохранены.`);
     } catch(e){setManualError(`Очистка не выполнена: ${e?.message||e}`);}
     finally{bulkWeekOperationRef.current=false;}
   };
@@ -16503,7 +16506,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
       count+=rows.length;
       const aoa=[
         [group.name],
-        [`Неделя ${week}: ${formatDateDM(monday)} — ${formatDateDM(addDays(monday,6))}`],
+        [`Неделя ${displayWeek(week)}: ${formatDateDM(monday)} — ${formatDateDM(addDays(monday,6))}`],
         ['Рабочая расстановка без разовых календарных замен. Можно импортировать через «Импорт Excel в целевую неделю».'],
         ['День / дата','Время','Дисциплина, вид занятия','Аудитория','Преподаватель','№ пары'],
         ...rows.map(row=>[
@@ -16530,7 +16533,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
     }
     if (!wb.SheetNames.length) {setManualError('Группы для выгрузки не найдены.');return;}
     XLSX.writeFile(wb,`raspisanie_Vse_gruppy_nedelya_${week}.xlsx`,{cellStyles:true});
-    setManualError(`✓ Excel за неделю ${week}: выгружено ${count} записей на ${wb.SheetNames.length} листах. Изменений в расписании нет.`);
+    setManualError(`✓ Excel за неделю ${displayWeek(week)}: выгружено ${count} записей на ${wb.SheetNames.length} листах. Изменений в расписании нет.`);
   };
 
   const clearSchedule = () => {
@@ -17310,7 +17313,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
       // every group/teacher in the semester just because the week changed.
       const res = detachScheduleWeek(nextWeek, weeklyPlanningTargetInstIds(nextWeek));
       if (!res?.ok) {
-        setManualError(res?.reason || `Не удалось подготовить неделю ${nextWeek}`);
+        setManualError(res?.reason || `Не удалось подготовить неделю ${displayWeek(nextWeek)}`);
         return;
       }
     }
@@ -19843,7 +19846,7 @@ ${[...new Set(forceReasons)].join("\n")}
         method:'POST',
         headers:{'Content-Type':'application/json'},
         body:JSON.stringify({
-          storageKey:'schedule-data-v2',
+          storageKey:WORKSPACE_KEY,
           instIds:drag.ids,
           weeks:weeklyPlanningMode ? [Number(scheduleWeek)] : weekNumbersForInstance(data.config, mergedUnplacedDisplayInstance(drag.ids) || inst),
           targetDay:day,
@@ -19971,7 +19974,7 @@ ${[...new Set(forceReasons)].join("\n")}
       setManualError("Нельзя перенести: выбранный день находится вне семестра или закрыт для обычных занятий.");
       return;
     }
-    if (date && streamGroups(inst).some((gid) => isGroupOnPractice(data, gid, date))) {
+    if (date && !inst?.isScheduleEvent && streamGroups(inst).some((gid) => isGroupOnPractice(data, gid, date))) {
       setManualError("Нельзя перенести: в этот день группа находится на практике.");
       return;
     }
@@ -20339,7 +20342,7 @@ ${check.reason || "Конфликт расписания"}
       }
       const expectedWeek = Number(load.pairsPerWeek || 0) || 0;
       if (expectedWeek && placedWeek + unplacedWeek > expectedWeek) {
-        weekly.push(`нед. ${w}: нужно ${expectedWeek}, стоит ${placedWeek}, осталось ${unplacedWeek}`);
+        weekly.push(`нед. ${displayWeek(w)}: нужно ${expectedWeek}, стоит ${placedWeek}, осталось ${unplacedWeek}`);
       }
     }
     if (weekly.length) {
@@ -21376,7 +21379,7 @@ ${check.reason || "Конфликт расписания"}
             }
             rows+="</tr>";
           }
-          return `<h3>Неделя ${week}</h3><table><thead><tr><th>Пара</th>${activeDayIndices.map((d)=>`<th>${esc(DAY_LABELS_FULL[d])}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table>`;
+          return `<h3>Неделя ${displayWeek(week)}</h3><table><thead><tr><th>Пара</th>${activeDayIndices.map((d)=>`<th>${esc(DAY_LABELS_FULL[d])}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table>`;
         }).join("");
       };
       const html=`<html xmlns:o='urn:schemas-microsoft-com:office:office' xmlns:w='urn:schemas-microsoft-com:office:word'><head><meta charset="utf-8"><title>${esc(title)}</title><style>body{font-family:Calibri,Arial,sans-serif;font-size:10pt}h1{font-size:16pt}h2{font-size:14pt;color:#1E3A5F;margin-top:22px}h3{font-size:11pt;margin:14px 0 5px}table{border-collapse:collapse;width:100%;margin-bottom:10px;table-layout:fixed}th,td{border:1px solid #888;padding:5px;vertical-align:top;font-size:9pt}th{background:#1E3A5F;color:#fff}.lesson{margin-bottom:4px}</style></head><body><h1>${esc(title)}</h1>${makeParity("odd","Нечётные недели")}${makeParity("even","Чётные недели")}</body></html>`;
@@ -21476,14 +21479,14 @@ th{background:#1E3A5F;color:#ffffff;}
       <span className="lesson-meta"><span>{assessmentGroupNames(row,id=>byId(data.groups,id)?.name).join(", ")}</span><span>{assessmentTeacherIds(row).map(id=>byId(data.teachers,id)?.name).filter(Boolean).join(", ")}</span><span>{assessmentRoomNames(row,id=>byId(data.rooms,id)?.name) || "Без аудитории"}</span></span>
     </button>);
   };
-  const practiceMeetingCards = (groupId,day,p) => groupCellFor(groupId,day,p).filter(c=>isPracticeMeeting(c.inst)).map(c=><div key={c.inst.instId} className="lesson-chip schedule-event-chip" onClick={e=>{e.stopPropagation();setInspecting(c.inst.instId);}}><div className="lesson-subject">Собрание по практике</div><div className="lesson-meta"><span>{c.inst.eventStartTime}–{c.inst.eventEndTime}</span><span>{instanceTeacherNames(data,c.inst).join(", ")}</span><span>{instanceGroupNames(data,c.inst).join(", ")}</span><span>{assignmentRoomLabel(data,c.a)}</span></div></div>);
+  const practiceEventCards = (groupId,day,p) => groupCellFor(groupId,day,p).filter(c=>c.inst?.isScheduleEvent&&!c.subOverride?.cancelled).map(c=><div key={c.inst.instId} className="lesson-chip schedule-event-chip" onClick={e=>{e.stopPropagation();setInspecting(c.inst.instId);}}><div className="lesson-subject">{c.inst.eventTitle||scheduleEventLabel(c.inst)}</div><div className="lesson-meta"><span>{c.inst.eventStartTime}–{c.inst.eventEndTime}</span><span>{instanceTeacherNames(data,c.inst).join(", ")}</span><span>{instanceGroupNames(data,c.inst).join(", ")}</span><span>{assignmentRoomLabel(data,c.a)}</span></div></div>);
   const renderSplitSchedulePane = () => {
     if (!splitScheduleOpen) return null;
     return <div className="schedule-split-pane schedule-split-secondary">
       <div className="schedule-split-head">
         <div className="schedule-split-title">
           <b>Второе окно</b>
-          <span>Неделя {scheduleWeek}</span>
+          <span>Неделя {displayWeek(scheduleWeek)}</span>
         </div>
         <div className="schedule-split-controls">
           <div className="view-switch split-kind-switch">
@@ -21507,7 +21510,7 @@ th{background:#1E3A5F;color:#ffffff;}
               {activeDayIndices.map((day)=>{
                 const splitPracticeDate = weekScope === "week" ? dateForScheduleDay(day) : null;
                 const splitPractice = splitScheduleKind === "group" && splitPracticeDate ? isGroupOnPractice(data, splitScheduleId, splitPracticeDate) : null;
-                if (splitPractice) return <td key={day} className="cell filled practice-cell">{examCards(splitScheduleKind,splitScheduleId,day,p)}{practiceMeetingCards(splitScheduleId,day,p)}<div className="lesson-chip practice-chip"><div className="lesson-subject">🧰 {splitPractice.name || `${splitPractice.kind} практика`}</div><div className="lesson-meta"><span>{byId(data.teachers,splitPractice.teacherId)?.name||""}</span></div></div></td>;
+                if (splitPractice) return <td key={day} className="cell filled practice-cell">{examCards(splitScheduleKind,splitScheduleId,day,p)}{practiceEventCards(splitScheduleId,day,p)}{manualMode&&!selectedWeekIsPastImmutable&&<button type="button" className="btn sm ghost practice-event-add" onClick={e=>{e.stopPropagation();openScheduleEventEditor({day:day,period:p,groupId:splitScheduleId});}}>＋ Мероприятие</button>}<div className="lesson-chip practice-chip"><div className="lesson-subject">🧰 {splitPractice.name || `${splitPractice.kind} практика`}</div><div className="lesson-meta"><span>{byId(data.teachers,splitPractice.teacherId)?.name||""}</span></div></div></td>;
                 const cells = splitScheduleCellFor(day,p);
                 const splitGroupId = splitScheduleKind === "group" ? splitScheduleId : null;
                 const splitGroupOverlap = splitGroupId ? groupOverlapInfoForSlot(splitGroupId, day, p) : null;
@@ -21647,13 +21650,13 @@ th{background:#1E3A5F;color:#ffffff;}
             </div>}
             {viewKind !== "semesterAll" && totalWeeksInSchedule > 0 && <div className="admin-week-nav">
               <button className="icon-btn" disabled={weekScope !== "week" || scheduleWeek <= 1} onClick={()=>changeScheduleWeek((w)=>Math.max(1,w-1))}>«</button>
-              <button className={"week-chip " + (weekScope === "week" ? (parityForWeekNumber(data.config,scheduleWeek)==="odd" ? "odd" : "even") : "")} onClick={()=>setWeekScope("week")} title="Показывать одну неделю"><span className="week-chip-num">{scheduleWeek}</span><span className="week-chip-label">{parityForWeekNumber(data.config,scheduleWeek)==="odd" ? "числ." : "знам."}</span></button>
+              <button className={"week-chip " + (weekScope === "week" ? (parityForWeekNumber(data.config,scheduleWeek)==="odd" ? "odd" : "even") : "")} onClick={()=>setWeekScope("week")} title="Показывать одну неделю"><span className="week-chip-num">{displayWeek(scheduleWeek)}</span><span className="week-chip-label">{parityForWeekNumber(data.config,scheduleWeek)==="odd" ? "числ." : "знам."}</span></button>
               <button className="icon-btn" disabled={weekScope !== "week" || scheduleWeek >= totalWeeksInSchedule} onClick={()=>changeScheduleWeek((w)=>Math.min(totalWeeksInSchedule,w+1))}>»</button>
               {!["allGroups","allTeachers","allRooms"].includes(viewKind) && <button className={"btn ghost sm" + (weekScope === "all" ? " on" : "")} onClick={()=>setWeekScope("all")}>Все недели</button>}
             </div>}
             {viewKind !== "semesterAll" && <div className="weekly-mode-controls">
               {!weeklyPlanningMode ? <button className="btn ghost" onClick={enterWeeklyPlanningMode}>📅 Перейти в недельный режим</button> : <>
-                <span className="week-mode-badge">Неделя {scheduleWeek}</span>
+                <span className="week-mode-badge">Неделя {displayWeek(scheduleWeek)}</span>
                 {SHOW_AUTO_CALC_CONTROLS && <button className="btn primary" disabled={generating || selectedWeekIsPastPublished} onClick={()=>onGenerate("", { fastMode:true, weekNumber:scheduleWeek })}>⚡ Собрать неделю автоматически</button>}
                 {SHOW_AUTO_CALC_CONTROLS && viewKind === "group" && viewId && <button className="btn ghost" disabled={generating || selectedWeekIsPastPublished} onClick={()=>onGenerate(viewId, { fastMode:true, weekNumber:scheduleWeek })}>⚡ Только эту группу</button>}
                 <button className="btn ghost" onClick={()=>setWeeklyPlanningMode(false)}>Выйти из недельного режима</button>
@@ -21674,11 +21677,11 @@ th{background:#1E3A5F;color:#ffffff;}
                 title="Что именно сделать публичным"
               >
                 <option value="all">Всё расписание</option>
-                {weeklyPlanningMode && <option value="week">Неделя {scheduleWeek}</option>}
+                {weeklyPlanningMode && <option value="week">Неделя {displayWeek(scheduleWeek)}</option>}
                 {viewKind === "group" && viewId && <option value="group">Только группа {byId(data.groups, viewId)?.name || ""}</option>}
               </select>
               <button className="btn primary" onClick={() => publishWithDuplicateGuard(publishScope === "week" && weeklyPlanningMode ? { scope:"week", weekNumber:scheduleWeek } : (publishScope === "group" && viewKind === "group" && viewId ? { scope: "group", groupId: viewId } : { scope: "all" }))}>
-                {publishScope === "week" && weeklyPlanningMode ? `Опубликовать неделю ${scheduleWeek}` : (publishScope === "group" && viewKind === "group" && viewId ? "Опубликовать группу" : "Опубликовать всё")}
+                {publishScope === "week" && weeklyPlanningMode ? `Опубликовать неделю ${displayWeek(scheduleWeek)}` : (publishScope === "group" && viewKind === "group" && viewId ? "Опубликовать группу" : "Опубликовать всё")}
               </button>
             </div>
             <button className="btn ghost" onClick={openPublishWeeks}>📣 Опубликовать недели выборочно</button>
@@ -21733,8 +21736,8 @@ th{background:#1E3A5F;color:#ffffff;}
         <div className="schedule-week-operations-body">
           <p>Изменения затронут выбранную целевую неделю. Перед выполнением сохраните резервную копию расписания.</p>
           <div className="bulk-week-tools">
-            <label className="bulk-week-field">Исходная неделя<select value={bulkSourceWeek||scheduleWeek} onChange={e=>setBulkSourceWeek(Number(e.target.value))}>{Array.from({length:weekToolTotal},(_,i)=><option key={i} value={i+1}>{i+1}</option>)}</select></label>
-            <label className="bulk-week-field">Целевая неделя<select value={bulkTargetWeek||scheduleWeek} onChange={e=>setBulkTargetWeek(Number(e.target.value))}>{Array.from({length:weekToolTotal},(_,i)=><option key={i} value={i+1}>{i+1}</option>)}</select></label>
+            <label className="bulk-week-field">Исходная неделя<select value={bulkSourceWeek||scheduleWeek} onChange={e=>setBulkSourceWeek(Number(e.target.value))}>{Array.from({length:weekToolTotal},(_,i)=><option key={i} value={i+1}>{displayWeek(i+1)}</option>)}</select></label>
+            <label className="bulk-week-field">Целевая неделя<select value={bulkTargetWeek||scheduleWeek} onChange={e=>setBulkTargetWeek(Number(e.target.value))}>{Array.from({length:weekToolTotal},(_,i)=><option key={i} value={i+1}>{displayWeek(i+1)}</option>)}</select></label>
             <button className="btn ghost" onClick={()=>inspectWeekMismatches(weekToolTarget)}>Показать расхождения с графиком</button>
             <button className="btn ghost" disabled={bulkWeekOperationRef.current} title="Проверить подтверждённые копии и сверхнормативные неназначенные технические записи целевой недели. Показывает предварительный список и создаёт резервную копию перед сохранением." onClick={()=>cleanupCopiedWeekDuplicates(weekToolTarget)}>🧹 Сверить с графиком и убрать лишнее</button>
             <button className="btn ghost" disabled={bulkWeekOperationRef.current} title="Заменить расписание всех групп по графику целевой недели, сохраняя позиции пар из исходной" onClick={()=>bulkReplaceWeek({sourceWeek:weekToolSource,targetWeek:weekToolTarget})}>↻ Копировать все группы</button>
@@ -21743,7 +21746,7 @@ th{background:#1E3A5F;color:#ffffff;}
           </div>
           {weekMismatchReview && <div className="week-mismatch-review" style={{marginTop:12,padding:14,border:'1px solid #d8dfe9',borderRadius:10,background:'#fff'}}>
             <div style={{display:'flex',justifyContent:'space-between',gap:12,alignItems:'center'}}>
-              <strong>Проверка недели {weekMismatchReview.week}: {weekMismatchReview.excess.length} превышений, {weekMismatchReview.rows.length} связанных записей</strong>
+              <strong>Проверка недели {displayWeek(weekMismatchReview.week)}: {weekMismatchReview.excess.length} превышений, {weekMismatchReview.rows.length} связанных записей</strong>
               <button className="btn ghost" onClick={()=>{setWeekMismatchReview(null);setWeekMismatchSelected([]);}}>Закрыть</button>
             </div>
             <p style={{fontSize:13,margin:'8px 0'}}>Здесь показаны ВСЕ связанные занятия. Размещённые занятия недоступны для удаления. Галочкой можно выбрать только одиночные неназначенные технические записи. Ноль в графике сам по себе не означает дубль.</p>
@@ -21765,7 +21768,7 @@ th{background:#1E3A5F;color:#ffffff;}
           </div>}
           <div className="bulk-week-export-row">
             <label className="bulk-week-field">Выгрузить неделю
-              <select value={bulkExportWeek||scheduleWeek} onChange={e=>setBulkExportWeek(Number(e.target.value))}>{Array.from({length:weekToolTotal},(_,i)=><option key={i} value={i+1}>{i+1}</option>)}</select>
+              <select value={bulkExportWeek||scheduleWeek} onChange={e=>setBulkExportWeek(Number(e.target.value))}>{Array.from({length:weekToolTotal},(_,i)=><option key={i} value={i+1}>{displayWeek(i+1)}</option>)}</select>
             </label>
             <button className="btn ghost" onClick={()=>exportOneWeekAllGroupsExcel(weekToolExport)}><Download size={15}/> Экспорт недели в Excel — все группы</button>
             <small>Скачивает выбранную неделю на отдельных листах групп, включая вручную поставленные ДО. Расписание не изменяет.</small>
@@ -21812,7 +21815,7 @@ th{background:#1E3A5F;color:#ffffff;}
         <div className="schedule-hard-conflict-banner">
           <strong>⚠ Фактические наложения{viewKind === "group" && viewId ? ` — ${byId(data.groups,viewId)?.name || "группа"}` : " групп"}: {visibleSemesterGroupConflictBlocks.length}</strong>
           <span>{viewKind === "group" ? "Предупреждение относится только к выбранной группе и меняется при переключении группы. " : ""}Учитываются только реальные конфликты; параллельные п/г 1 и п/г 2, а также мероприятие, начинающееся внутри учебной пары, конфликтом не считаются.</span>
-          {visibleSemesterGroupConflictBlocks.slice(0,2).map((c,idx)=><span key={`${c.gid}_${c.day}_${c.period}_${c.a?.instId}_${c.b?.instId}_${idx}`} className="schedule-hard-conflict-line">{viewKind === "allGroups" ? `${byId(data.groups,c.gid)?.name||"Группа"} · ` : ""}{DAY_LABELS[c.day]} · {c.period+1}-я пара · недели {c.weeks.join(", ")}: {lessonLabel(c.a,data).subj} ↔ {lessonLabel(c.b,data).subj}</span>)}
+          {visibleSemesterGroupConflictBlocks.slice(0,2).map((c,idx)=><span key={`${c.gid}_${c.day}_${c.period}_${c.a?.instId}_${c.b?.instId}_${idx}`} className="schedule-hard-conflict-line">{viewKind === "allGroups" ? `${byId(data.groups,c.gid)?.name||"Группа"} · ` : ""}{DAY_LABELS[c.day]} · {c.period+1}-я пара · недели {compactWeekNumbers(c.weeks)}: {lessonLabel(c.a,data).subj} ↔ {lessonLabel(c.b,data).subj}</span>)}
           {visibleSemesterGroupConflictBlocks.length > 2 && <span className="schedule-hard-conflict-line">…ещё {visibleSemesterGroupConflictBlocks.length - 2}</span>}
         </div>
       )}
@@ -21826,7 +21829,7 @@ th{background:#1E3A5F;color:#ffffff;}
             const teacherName=byId(data.teachers,c.teacherId)?.name||"Преподаватель";
             const ga=instanceGroupNames(data,c.a).join(", ")||byId(data.groups,c.a?.groupId)?.name||"группа";
             const gb=instanceGroupNames(data,c.b).join(", ")||byId(data.groups,c.b?.groupId)?.name||"группа";
-            return <span key={`${c.teacherId}_${c.day}_${c.period}_${c.a?.instId}_${c.b?.instId}_${idx}`} className="schedule-hard-conflict-line">{teacherName} · {DAY_LABELS[c.day]} · {c.period+1}-я пара · недели {c.weeks.join(", ")}: {ga} — {lessonLabel(c.a,data).subj} ↔ {gb} — {lessonLabel(c.b,data).subj}</span>;
+            return <span key={`${c.teacherId}_${c.day}_${c.period}_${c.a?.instId}_${c.b?.instId}_${idx}`} className="schedule-hard-conflict-line">{teacherName} · {DAY_LABELS[c.day]} · {c.period+1}-я пара · недели {compactWeekNumbers(c.weeks)}: {ga} — {lessonLabel(c.a,data).subj} ↔ {gb} — {lessonLabel(c.b,data).subj}</span>;
           })}
           {visibleSemesterTeacherConflictBlocks.length > 2 && <span className="schedule-hard-conflict-line">…ещё {visibleSemesterTeacherConflictBlocks.length - 2}</span>}
         </div>
@@ -21846,7 +21849,7 @@ th{background:#1E3A5F;color:#ffffff;}
             const ga=instanceGroupNames(data,c.a).join(", ")||byId(data.groups,c.a?.groupId)?.name||"группа";
             const gb=instanceGroupNames(data,c.b).join(", ")||byId(data.groups,c.b?.groupId)?.name||"группа";
             return <span key={`${c.roomId}_${c.day}_${c.period}_${c.a?.instId}_${c.b?.instId}_${idx}`} className="schedule-hard-conflict-line">
-              {roomName} · {DAY_LABELS[c.day]} · {c.period+1}-я пара · недели {c.weeks.join(", ")}:
+              {roomName} · {DAY_LABELS[c.day]} · {c.period+1}-я пара · недели {compactWeekNumbers(c.weeks)}:
               {" "}{ga} — {lessonLabel(c.a,data).subj} ↔ {gb} — {lessonLabel(c.b,data).subj}
               {c.intentional ? " · ⚠ ручное исключение" : ""}
             </span>;
@@ -21902,7 +21905,7 @@ th{background:#1E3A5F;color:#ffffff;}
                       const booking = practiceDate ? practiceBookingAt(practice, practiceDate, p) : null;
                       const roomName = booking ? byId(data.rooms,booking.roomId)?.name || "" : "";
                       return <td key={day} className={`cell filled practice-cell${manualMode?" clickable":""}`} onClick={()=>{ if(manualMode&&practiceDate) setPracticeRoomPicker({practiceId:practice.id,date:practiceDate,period:p}); }}>
-                        {examCards(viewKind,viewId,day,p)}{practiceMeetingCards(viewId,day,p)}{shortenedSlotTime&&<div className="shortened-cell-time">⏱ {shortenedSlotTime}</div>}{!shortenedSlotTime&&customGroupBellTime&&<div className="group-custom-bell-time">🕐 {customGroupBellTime}</div>}
+                        {examCards(viewKind,viewId,day,p)}{practiceEventCards(viewId,day,p)}{manualMode&&!selectedWeekIsPastImmutable&&<button type="button" className="btn sm ghost practice-event-add" onClick={e=>{e.stopPropagation();openScheduleEventEditor({day:day,period:p,groupId:viewId});}}>＋ Мероприятие</button>}{shortenedSlotTime&&<div className="shortened-cell-time">⏱ {shortenedSlotTime}</div>}{!shortenedSlotTime&&customGroupBellTime&&<div className="group-custom-bell-time">🕐 {customGroupBellTime}</div>}
                         <div className="lesson-chip practice-chip"><div className="lesson-subject">🧰 {practice.name || `${practice.kind} практика`}</div>
                         <div className="lesson-meta">{p===0&&<><span>{byId(data.teachers,practice.teacherId)?.name||""}</span><span>{formatDateDM(practice.dateStart)}–{formatDateDM(practice.dateEnd)}</span></>}{roomName&&<span>📍 ауд. {roomName}</span>}{manualMode&&!roomName&&<span>+ назначить аудиторию на эту пару</span>}{p===0&&practice.note&&<span>{practice.note}</span>}</div></div></td>;
                     }
@@ -22002,7 +22005,7 @@ th{background:#1E3A5F;color:#ffffff;}
                               <div className="lesson-subject">
                                 {subj}{scheduleSubgroupLabel(data, cell.inst, viewKind === "group" ? viewId : "")}{cell.inst.halfPair && <span className="half-pair-badge">1 ак.ч. · {(cell.a?.half ?? 0) + 1}-я половина</span>}{manualMode && <span className="drag-mini-handle" title="Перетащить на другой слот">⋮⋮</span>}
                                 {cell.inst.weekPattern && cell.inst.weekPattern !== "all" && (
-                                  <span className="week-badge" title={weekScope === "week" ? `нед. ${scheduleWeek}` : `недели: ${compactWeekNumbers(actualWeeksForAssignedDay(cell.inst, day, p))}`}>{weekScope === "week" ? `нед. ${scheduleWeek}` : `недели: ${compactWeekNumbers(actualWeeksForAssignedDay(cell.inst, day, p))}`}</span>
+                                  <span className="week-badge" title={weekScope === "week" ? `нед. ${displayWeek(scheduleWeek)}` : `недели: ${compactWeekNumbers(actualWeeksForAssignedDay(cell.inst, day, p))}`}>{weekScope === "week" ? `нед. ${displayWeek(scheduleWeek)}` : `недели: ${compactWeekNumbers(actualWeeksForAssignedDay(cell.inst, day, p))}`}</span>
                                 )}
                                 {(cell.inst.streamGroupIds || []).length > 0 && (
                                   <span className="week-badge stream" title="Потоковая пара">🔗 поток</span>
@@ -22103,7 +22106,7 @@ th{background:#1E3A5F;color:#ffffff;}
                     const rowHasCustomBell = groupHasCustomBellDay(data, group.id, day, practiceDate || "");
                     const shortenedSlotTime = practiceDate && isShortenedDate(data.config, practiceDate) ? periodTimeForDate(data.config, p, practiceDate) : "";
                     const practice=practiceDate ? isGroupOnPractice(data,group.id,practiceDate) : null;
-                    if(practice){ const pb=practiceBookingAt(practice,practiceDate,p); return <td key={day} className={`cell filled practice-cell${manualMode?" clickable":""}`} onClick={()=>{ if(manualMode&&practiceDate) setPracticeRoomPicker({practiceId:practice.id,date:practiceDate,period:p}); }}>{examCards("group",group.id,day,p)}{practiceMeetingCards(group.id,day,p)}{rowHasCustomBell&&<div className="group-custom-bell-time">🕐 {rowBellTime}</div>}<div className="lesson-chip practice-chip"><div className="lesson-subject">🧰 {practice.name || `${practice.kind} практика`}</div><div className="lesson-meta">{p===0&&<span>{byId(data.teachers,practice.teacherId)?.name||""}</span>}{pb&&<span>📍 ауд. {byId(data.rooms,pb.roomId)?.name||""}</span>}</div></div></td>; }
+                    if(practice){ const pb=practiceBookingAt(practice,practiceDate,p); return <td key={day} className={`cell filled practice-cell${manualMode?" clickable":""}`} onClick={()=>{ if(manualMode&&practiceDate) setPracticeRoomPicker({practiceId:practice.id,date:practiceDate,period:p}); }}>{examCards("group",group.id,day,p)}{practiceEventCards(group.id,day,p)}{manualMode&&!selectedWeekIsPastImmutable&&<button type="button" className="btn sm ghost practice-event-add" onClick={e=>{e.stopPropagation();openScheduleEventEditor({day:day,period:p,groupId:group.id});}}>＋ Мероприятие</button>}{rowHasCustomBell&&<div className="group-custom-bell-time">🕐 {rowBellTime}</div>}<div className="lesson-chip practice-chip"><div className="lesson-subject">🧰 {practice.name || `${practice.kind} практика`}</div><div className="lesson-meta">{p===0&&<span>{byId(data.teachers,practice.teacherId)?.name||""}</span>}{pb&&<span>📍 ауд. {byId(data.rooms,pb.roomId)?.name||""}</span>}</div></div></td>; }
                     const cells = groupCellFor(group.id, day, p);
                     const groupOverlap = groupOverlapInfoForSlot(group.id, day, p);
                     const emptyGroupCellPeer = cells.length === 0 ? schedulePeerForCell(day, p, group.id) : null;
@@ -22115,7 +22118,7 @@ th{background:#1E3A5F;color:#ffffff;}
                       onDrop={(e)=>{if(manualMode&&(draggingLessonRef.current||draggingUnplaced)){handleGridDrop(e,day,p);}}}
                       onClick={() => {
                         if (!manualMode) return;
-                        if (selectedWeekIsPastImmutable) { setManualError(`Неделя ${scheduleWeek} уже прошла и зафиксирована.`); return; }
+                        if (selectedWeekIsPastImmutable) { setManualError(`Неделя ${displayWeek(scheduleWeek)} уже прошла и зафиксирована.`); return; }
                         if (cells.length === 0) setPending({ day, period: p, groupId: group.id });
                         else if (cells.length === 1 && !cells[0].subOverride?.cancelled) setInspecting(cells[0].inst.instId);
                       }}>
@@ -22272,11 +22275,11 @@ th{background:#1E3A5F;color:#ffffff;}
           <div className="unplaced-head">
             <AlertTriangle size={17} />
             <div>
-              <strong>Не расставлено за неделю {scheduleWeek}: {unplacedWeekPairUnits} пар · за семестр: {unplacedSemesterPairUnits} пар</strong>
+              <strong>Не расставлено за неделю {displayWeek(scheduleWeek)}: {unplacedWeekPairUnits} пар · за семестр: {unplacedSemesterPairUnits} пар</strong>
               <div className="unplaced-subtitle">
                 {weeklyPlanningMode
-                  ? `${unplacedDisplayGroups.length} блоков относятся к ${scheduleWeek}-й неделе; список ниже отфильтрован по этой неделе.`
-                  : `Семестровый список синхронизирован с выбранной неделей: сверху отдельно показано, сколько из общего остатка нужно поставить именно на ${scheduleWeek}-ю неделю.`}
+                  ? `${unplacedDisplayGroups.length} блоков относятся к ${displayWeek(scheduleWeek)}-й неделе; список ниже отфильтрован по этой неделе.`
+                  : `Семестровый список синхронизирован с выбранной неделей: сверху отдельно показано, сколько из общего остатка нужно поставить именно на ${displayWeek(scheduleWeek)}-ю неделю.`}
                 {" "}Поточные связи показаны прямо в строке. Если требование входит в повторяющийся блок, при постановке можно выбрать: <b>только открытую неделю</b> или <b>сразу весь блок</b>. В ручном режиме блок можно перетащить прямо в ячейку сетки. Проверка drop и варианты рассчитываются на сервере.
               </div>
             </div>
@@ -22297,7 +22300,7 @@ th{background:#1E3A5F;color:#ffffff;}
               })() : "";
               const group = byId(data.groups, inst.groupId)?.name || "";
               const weeks = weeklyPlanningMode ? [Number(scheduleWeek)] : weekNumbersForInstance(data.config, inst);
-              const weekText = weeks.length ? `нед. ${weeks.join(", ")}` : "недели не определены";
+              const weekText = weeks.length ? `нед. ${compactWeekNumbers(weeks)}` : "недели не определены";
               const blockPeriodText = (() => {
                 if (!weeks.length || !data.config?.semesterStart) return "";
                 const first = dateForWeekDay(data.config, Math.min(...weeks), 0);
@@ -22347,7 +22350,7 @@ th{background:#1E3A5F;color:#ffffff;}
                   type="button"
                   className="unplaced-quick-delete"
                   aria-label={`Удалить карточку ${offGraphCleanupKind === "surplus" ? "сверх" : "вне"} графика`}
-                  title={`Удалить лишнюю карточку ${offGraphCleanupKind === "surplus" ? "сверх" : "вне"} графика ${weeklyPlanningMode ? `только на ${scheduleWeek}-й неделе` : "за отмеченные недели"}`}
+                  title={`Удалить лишнюю карточку ${offGraphCleanupKind === "surplus" ? "сверх" : "вне"} графика ${weeklyPlanningMode ? `только на ${displayWeek(scheduleWeek)}-й неделе` : "за отмеченные недели"}`}
                   disabled={!!removingUnplacedKey}
                   onPointerDown={(e)=>e.stopPropagation()}
                   onDragStart={(e)=>e.preventDefault()}
@@ -22461,7 +22464,7 @@ th{background:#1E3A5F;color:#ffffff;}
         <div className="all-good"><CheckCircle2 size={16} /> Все пары размещены без накладок.</div>
       )}
       {sched && weeklyPlanningMode && baseVisibleUnplacedIds.length > 0 && visibleUnplacedIds.length === 0 && (
-        <div className="all-good"><CheckCircle2 size={16} /> На {scheduleWeek}-ю неделю всё расставлено. За семестр остаётся {unplacedSemesterPairUnits} пар.</div>
+        <div className="all-good"><CheckCircle2 size={16} /> На {displayWeek(scheduleWeek)}-ю неделю всё расставлено. За семестр остаётся {unplacedSemesterPairUnits} пар.</div>
       )}
 
       {!sched && (
@@ -22499,7 +22502,7 @@ th{background:#1E3A5F;color:#ffffff;}
                 const streamGroupNames=streamGroups(enrichScheduleInstance(c.inst)).map((gid)=>byId(data.groups,gid)?.name||gid);
                 const multiGroup=streamGroupNames.length>1;
                 return <div key={c.key} style={{padding:'10px 12px',border:'1px solid #f0c36d',borderRadius:10,background:'#fffbeb'}}>
-                  <div><b>Неделя {c.week} · {DAY_LABELS_FULL[c.day] || ''} · {c.period+1}-я пара · {formatDateDM(c.date)}</b></div>
+                  <div><b>Неделя {displayWeek(c.week)} · {DAY_LABELS_FULL[c.day] || ''} · {c.period+1}-я пара · {formatDateDM(c.date)}</b></div>
                   <div style={{marginTop:4}}><b>{label.subj}</b>{label.type ? ` (${label.type})` : ''}</div>
                   <div className="muted">{teacher} · {rooms}</div>
                   <div style={{marginTop:4}}>Перекрывает: <b>{practiceName}</b>{c.practice?.dateStart ? ` · ${formatDateDM(c.practice.dateStart)}–${formatDateDM(c.practice.dateEnd)}` : ''}</div>
@@ -22656,7 +22659,7 @@ th{background:#1E3A5F;color:#ffffff;}
             if(!res.ok){setManualError(res.reason||"Не удалось восстановить пару");return;}
             setRestorePastUnplaced(null);
             setOpenedUnplacedId("");
-            setManualError(`✓ Пара восстановлена в ${chosenWeek}-ю неделю. Сервер сохраняет изменение.`);
+            setManualError(`✓ Пара восстановлена в ${displayWeek(chosenWeek)}-ю неделю. Сервер сохраняет изменение.`);
             setTimeout(()=>setManualError((cur)=>cur.startsWith("✓ Пара восстановлена")?"":cur),5000);
           }catch(e){console.error("Past unplaced restore failed",e);setManualError(`Ошибка восстановления: ${e?.message||"неизвестная ошибка"}`);}
         };
@@ -22664,7 +22667,7 @@ th{background:#1E3A5F;color:#ffffff;}
           <div className="split-block-help">Используйте это только для пары, которая <b>фактически проводилась</b>, но ошибочно оказалась в «Неразмещённых». Система восстановит только выбранную неделю и <b>не изменит график</b>. Уже стоящие занятия не удаляются и не двигаются.</div>
           <div className="split-block-summary"><b>{byId(data.groups,inst.groupId)?.name||instanceGroupNames(data,inst).join(", ")} — {lessonLabel(inst,data).subj}</b><span>{byId(data.teachers,inst.teacherId)?.name||""}{lessonLabel(inst,data).type?` · ${lessonLabel(inst,data).type}`:""}</span><span>Доступные прошедшие недели: <b>{pastWeeks.join(", ")}</b></span></div>
           <div className="split-slot-grid">
-            <label className="field"><span>Неделя</span><select value={chosenWeek} onChange={(e)=>setRestorePastUnplaced({...restorePastUnplaced,week:Number(e.target.value)})}>{pastWeeks.map((w)=><option key={w} value={w}>{w}-я неделя · {formatDateDM(dateForWeekDay(data.config,w,0))}–{formatDateDM(dateForWeekDay(data.config,w,6))}</option>)}</select></label>
+            <label className="field"><span>Неделя</span><select value={chosenWeek} onChange={(e)=>setRestorePastUnplaced({...restorePastUnplaced,week:Number(e.target.value)})}>{pastWeeks.map((w)=><option key={w} value={w}>{displayWeek(w)}-я неделя · {formatDateDM(dateForWeekDay(data.config,w,0))}–{formatDateDM(dateForWeekDay(data.config,w,6))}</option>)}</select></label>
             <label className="field"><span>День</span><select value={restorePastUnplaced.day} onChange={(e)=>setRestorePastUnplaced({...restorePastUnplaced,day:Number(e.target.value)})}>{activeDayIndices.map((d)=><option key={d} value={d}>{DAY_LABELS_FULL[d]}</option>)}</select></label>
             <label className="field"><span>Пара</span><select value={restorePastUnplaced.period} onChange={(e)=>setRestorePastUnplaced({...restorePastUnplaced,period:Number(e.target.value)})}>{Array.from({length:data.config.periodsPerDay||6},(_,p)=><option key={p} value={p}>{p+1} · {data.config.periodTimes?.[p]||""}</option>)}</select></label>
           </div>
@@ -22690,7 +22693,7 @@ th{background:#1E3A5F;color:#ffffff;}
         return <Modal title={splitUnplaced.moveWeekMode ? "Перенести неделю из «Неразмещённого»" : "Расщепить неразмещённый блок"} onClose={()=>setSplitUnplaced(null)}>
           <div className="split-block-help">{splitUnplaced.moveWeekMode ? <>Выберите неделю, новый день и пару. Система отделит <b>только выбранную неделю</b> от блока и поставит её в новый день; остальные недели останутся в «Не размещено» без изменений.</> : <>Выберите конкретные недели, которые нужно отделить от этой строки. <b>«Расщепить без размещения»</b> только создаёт два независимых блока в «Не размещено» — без дня, пары и аудитории. Поля ниже используются только для кнопки <b>«Расщепить и поставить»</b>.</>}</div>
           <div className="split-block-summary"><b>{lessonLabel(inst,data).subj}</b><span>{byId(data.groups,inst.groupId)?.name||""}</span><span>Период блока: <b>{compactWeekNumbers(weeks) || weeks.join(", ")}</b></span><span>Выбрано: <b>{selectedUnits}</b> пар</span></div>
-          <label className="field"><span>Недели</span><div className="split-week-grid">{weeks.map((w)=><label key={w} className={`split-week-chip${selected.has(w)?" selected":""}`}><input type="checkbox" checked={selected.has(w)} onChange={(e)=>{const next=new Set(selected);e.target.checked?next.add(w):next.delete(w);setSplitUnplaced({...splitUnplaced,weeks:[...next].sort((a,b)=>a-b)});}}/><span>{w}</span></label>)}</div></label>
+          <label className="field"><span>Недели</span><div className="split-week-grid">{weeks.map((w)=><label key={w} className={`split-week-chip${selected.has(w)?" selected":""}`}><input type="checkbox" checked={selected.has(w)} onChange={(e)=>{const next=new Set(selected);e.target.checked?next.add(w):next.delete(w);setSplitUnplaced({...splitUnplaced,weeks:[...next].sort((a,b)=>a-b)});}}/><span>{displayWeek(w)}</span></label>)}</div></label>
           <div className="split-slot-grid">
             <label className="field"><span>День · только для размещения</span><select value={splitUnplaced.day} onChange={(e)=>setSplitUnplaced({...splitUnplaced,day:Number(e.target.value)})}>{activeDayIndices.map((d)=><option key={d} value={d}>{DAY_LABELS_FULL[d]}</option>)}</select></label>
             <label className="field"><span>Пара · только для размещения</span><select value={splitUnplaced.period} onChange={(e)=>setSplitUnplaced({...splitUnplaced,period:Number(e.target.value)})}>{Array.from({length:data.config.periodsPerDay||6},(_,p)=><option key={p} value={p}>{p+1} · {data.config.periodTimes?.[p]||""}</option>)}</select></label>
@@ -22756,7 +22759,7 @@ th{background:#1E3A5F;color:#ffffff;}
               const checked=publishWeeksDraft.includes(w);
               const monday=dateForWeekDay(data.config,w,0);
               const sunday=dateForWeekDay(data.config,w,6);
-              return <label key={w} className={`publish-week-chip${checked?" selected":""}`}><input type="checkbox" checked={checked} onChange={(e)=>setPublishWeeksDraft((prev)=>e.target.checked?[...new Set([...prev,w])].sort((a,b)=>a-b):prev.filter((x)=>x!==w))}/><span><b>Неделя {w}</b>{monday&&sunday?<small>{formatDateDM(monday)}–{formatDateDM(sunday)}</small>:null}</span></label>;
+              return <label key={w} className={`publish-week-chip${checked?" selected":""}`}><input type="checkbox" checked={checked} onChange={(e)=>setPublishWeeksDraft((prev)=>e.target.checked?[...new Set([...prev,w])].sort((a,b)=>a-b):prev.filter((x)=>x!==w))}/><span><b>Неделя {displayWeek(w)}</b>{monday&&sunday?<small>{formatDateDM(monday)}–{formatDateDM(sunday)}</small>:null}</span></label>;
             })}
           </div>
           <div className="modal-actions">
@@ -22817,7 +22820,7 @@ th{background:#1E3A5F;color:#ffffff;}
             <label>Показывать нагрузку на неделю</label>
             <select value={candidateWeekFilter} onChange={(e)=>setCandidateWeekFilter(e.target.value)}>
               <option value="">Все недели</option>
-              {Array.from({length: totalWeeksInSchedule || 0}, (_,i)=>i+1).map((w)=><option key={w} value={String(w)}>{w}-я неделя{Number(w)===Number(scheduleWeek)?" · выбранная":""}</option>)}
+              {Array.from({length: totalWeeksInSchedule || 0}, (_,i)=>i+1).map((w)=><option key={w} value={String(w)}>{displayWeek(w)}-я неделя{Number(w)===Number(scheduleWeek)?" · выбранная":""}</option>)}
             </select>
           </div>
           <div className="candidate-section-title">Неразмещённые пары{candidateWeekFilter ? ` · неделя ${candidateWeekFilter}` : ""}</div>
@@ -22901,8 +22904,8 @@ th{background:#1E3A5F;color:#ffffff;}
                     if(!combined)return null;
                     return <button className="btn sm remote-over-quota-btn" title="Ручное исключение: перевести только открытую неделю этой пары в ДО, не меняя базовые 50% нагрузки" onClick={()=>{
                       const busyNow=teacherOccupiedWeeksForCandidate(effectiveInst,pending.day,pending.period,[Number(scheduleWeek)],null);
-                      if(busyNow.length&&!window.confirm(`Преподаватель уже занят в этом слоте на ${scheduleWeek}-й неделе. Всё равно продолжить ручную постановку в ДО?`))return;
-                      if(!window.confirm(`Поставить только ${scheduleWeek}-ю неделю этой пары дистанционно сверх базовых 50%?\n\nНагрузка останется «Комбинированно · 50%». Изменится только эта конкретная неделя.`))return;
+                      if(busyNow.length&&!window.confirm(`Преподаватель уже занят в этом слоте на ${displayWeek(scheduleWeek)}-й неделе. Всё равно продолжить ручную постановку в ДО?`))return;
+                      if(!window.confirm(`Поставить только ${displayWeek(scheduleWeek)}-ю неделю этой пары дистанционно сверх базовых 50%?\n\nНагрузка останется «Комбинированно · 50%». Изменится только эта конкретная неделя.`))return;
                       const res=prepareConcreteWeekRemote(inst.instId,scheduleWeek,{day:pending.day,period:pending.period},{targetGroupId:pending.groupId || (viewKind==="group"?viewId:inst.groupId)});
                       if(!res.ok){setManualError(res.reason||"Не удалось поставить пару в ДО");return;}
                       setPending(null);
@@ -23686,8 +23689,8 @@ th{background:#1E3A5F;color:#ffffff;}
                     const names=firstCourseConcreteRemoteCandidateNames(inst,scheduleWeek);
                     return <div className="inspect-note">
                       <b>1 курс · объединение ДО этой пары.</b> {names.length
-                        ? `На ${scheduleWeek}-й неделе есть совместимые группы: ${names.slice(0,6).join(", ")}${names.length>6?` +${names.length-6}`:""}. Переводите и объединяйте именно эту пару, а не всю нагрузку.`
-                        : `На ${scheduleWeek}-й неделе совместимых групп с тем же предметом, преподавателем и видом занятия не найдено.`}
+                        ? `На ${displayWeek(scheduleWeek)}-й неделе есть совместимые группы: ${names.slice(0,6).join(", ")}${names.length>6?` +${names.length-6}`:""}. Переводите и объединяйте именно эту пару, а не всю нагрузку.`
+                        : `На ${displayWeek(scheduleWeek)}-й неделе совместимых групп с тем же предметом, преподавателем и видом занятия не найдено.`}
   </div>;
                   })()}
 
@@ -24891,7 +24894,7 @@ function ReportsPanel({data}) {
       {(kind==='gph'||kind==='all')&&<><label>С<input type="date" value={from} onChange={e=>setFrom(e.target.value)}/></label><label>По<input type="date" value={to} onChange={e=>setTo(e.target.value)}/></label></>}
       <label>Преподаватель<select value={teacherId} onChange={e=>setTeacherId(e.target.value)}><option value="">Все преподаватели</option>{teachers.map(t=><option value={String(t.id)} key={t.id}>{t.name}</option>)}</select></label>
       {kind==='unplaced'&&<><label>Группа<select value={groupId} onChange={e=>setGroupId(e.target.value)}><option value="">Все группы</option>{groups.map(g=><option value={String(g.id)} key={g.id}>{g.name}</option>)}</select></label>
-        <label>Неделя<select value={weekFilter} onChange={e=>setWeekFilter(e.target.value)}><option value="">Все недели</option>{[...new Set(placementRows.map(x=>x.week))].sort((a,b)=>a-b).map(w=><option key={w} value={String(w)}>{w}</option>)}</select></label></>}
+        <label>Неделя<select value={weekFilter} onChange={e=>setWeekFilter(e.target.value)}><option value="">Все недели</option>{[...new Set(placementRows.map(x=>x.week))].sort((a,b)=>a-b).map(w=><option key={w} value={String(w)}>{displayWeek(w)}</option>)}</select></label></>}
       {(kind==='balance'||kind==='unplaced')&&<label style={{display:'flex',gap:6,alignItems:'center'}}><input type="checkbox" checked={transfersOnly} onChange={e=>setTransfersOnly(e.target.checked)}/> С передачами нагрузки</label>}
       <button className="btn primary" onClick={download}><Download size={14}/> {kind==='unplaced'?'Excel — все группы и преподаватели':'Экспорт в Excel'}</button>
       {kind==='gph'&&<button className="btn" disabled={!teacherId} onClick={downloadAct}><Download size={14}/> Проект акта Word</button>}
@@ -26212,7 +26215,7 @@ function VersionsPanel({data,onRestore,currentUser}){
   };
   const refreshArchive=async()=>{
     setArchiveError("");
-    try{setArchiveData(await scheduleArchiveList("schedule-data-v2"));}catch(e){setArchiveError(e?.message||"Не удалось загрузить архив публикаций");}
+    try{setArchiveData(await scheduleArchiveList(WORKSPACE_KEY));}catch(e){setArchiveError(e?.message||"Не удалось загрузить архив публикаций");}
   };
   useEffect(()=>{refreshBackups();refreshArchive();},[]);
 
@@ -26227,16 +26230,16 @@ function VersionsPanel({data,onRestore,currentUser}){
     if(!week)return;
     const publishedWeeks=new Set((data.publishedWeeks||[]).map(Number));
     if(data.publicWeekSelectionEnabled===true && !publishedWeeks.has(week)){
-      setArchiveError(`Неделя ${week} ещё не опубликована. Сначала опубликуйте её.`);
+      setArchiveError(`Неделя ${displayWeek(week)} ещё не опубликована. Сначала опубликуйте её.`);
       return;
     }
     const prior=(archiveData.weekFinals||[]).filter((x)=>Number(x.week)===week);
     const revision=prior.length?Math.max(...prior.map((x)=>Number(x.revision)||0))+1:1;
-    if(!window.confirm(`${prior.length?"Создать новую ревизию":"Зафиксировать"} итога ${week}-й недели?\n\nБудет сохранена последняя опубликованная версия недели. Рабочее расписание не изменится.${prior.length?`\nПредыдущие ревизии останутся в архиве; новая будет ревизией ${revision}.`:""}`))return;
+    if(!window.confirm(`${prior.length?"Создать новую ревизию":"Зафиксировать"} итога ${displayWeek(week)}-й недели?\n\nБудет сохранена последняя опубликованная версия недели. Рабочее расписание не изменится.${prior.length?`\nПредыдущие ревизии останутся в архиве; новая будет ревизией ${revision}.`:""}`))return;
     setArchiveBusy(`final-${week}`);
     setArchiveError("");
     try{
-      await scheduleFinalizeWeek("schedule-data-v2",week,{
+      await scheduleFinalizeWeek(WORKSPACE_KEY,week,{
         userId:currentUser?.id||"",
         by:currentUser?.name||currentUser?.login||"Сотрудник",
       });
@@ -26247,7 +26250,7 @@ function VersionsPanel({data,onRestore,currentUser}){
 
   const downloadArchive=async(kind,id)=>{
     setArchiveBusy(id);setArchiveError("");
-    try{await scheduleArchiveDownload("schedule-data-v2",kind,id);}
+    try{await scheduleArchiveDownload(WORKSPACE_KEY,kind,id);}
     catch(e){setArchiveError(e?.message||"Не удалось скачать архив");}
     finally{setArchiveBusy("");}
   };
@@ -26257,7 +26260,7 @@ function VersionsPanel({data,onRestore,currentUser}){
     if(!id)return;
     setArchiveBusy(`xlsx-${id}`);setArchiveError("");
     try{
-      const payload=await scheduleArchiveGet("schedule-data-v2",kind,id);
+      const payload=await scheduleArchiveGet(WORKSPACE_KEY,kind,id);
       const snapshot=payload?.snapshot;
       if(!snapshot)throw new Error("Архивный снимок не найден");
       const fileName=kind==="week-final"
@@ -26284,14 +26287,14 @@ function VersionsPanel({data,onRestore,currentUser}){
       </div>
       <div className="archive-final-controls">
         <select value={finalWeek} onChange={(e)=>setFinalWeek(Number(e.target.value))}>
-          {Array.from({length:Math.max(0,totalSemesterWeeks(data.config))},(_,i)=>i+1).map((w)=><option value={w} key={w}>Неделя {w}</option>)}
+          {Array.from({length:Math.max(0,totalSemesterWeeks(data.config))},(_,i)=>i+1).map((w)=><option value={w} key={w}>Неделя {displayWeek(w)}</option>)}
         </select>
         <button className="btn primary sm" disabled={!!archiveBusy} onClick={finalizeWeek}>{archiveBusy===`final-${finalWeek}`?"Фиксирую…":"Зафиксировать итог недели"}</button>
       </div>
       {archiveError&&<div className="notice danger" style={{marginTop:10}}>{archiveError}</div>}
       <div className="archive-final-list">
         {[...finalsByWeek.entries()].sort((a,b)=>b[0]-a[0]).map(([week,items])=><div className="archive-week-row" key={week}>
-          <b>Неделя {week}</b>
+          <b>Неделя {displayWeek(week)}</b>
           <div className="archive-revisions">
             {items.sort((a,b)=>(b.revision||0)-(a.revision||0)).map((x)=><span key={x.archiveId} className="archive-revision-actions">
               <span className="archive-revision-caption">рев. {x.revision} · {new Date(x.finalizedAt).toLocaleString("ru-RU")} · {x.finalizedBy||"—"}</span>
@@ -26678,13 +26681,13 @@ function ExamWeeksPanel({ data, set }) {
       <div className="schedule-toolbar"><button className="btn ghost sm" onClick={()=>setSelectedGroups(groups.map((g)=>String(g.id)))}>Выбрать все группы</button><button className="btn ghost sm" onClick={()=>setSelectedGroups([])}>Снять выбор</button><span className="muted">Выбрано: {selectedGroups.length}</span></div>
       <div className="exam-groups-picker">{groups.map((g)=><label key={g.id}><input type="checkbox" checked={selectedGroups.includes(String(g.id))} onChange={()=>toggle(selectedGroups,setSelectedGroups,String(g.id))}/>{g.name}</label>)}</div>
       <h4>Недели семестра</h4>
-      <div className="exam-weeks-picker">{Array.from({length:count},(_,i)=>i+1).map((n)=><label key={n} className={selectedWeeks.includes(n)?"selected":""}><input type="checkbox" checked={selectedWeeks.includes(n)} onChange={()=>toggle(selectedWeeks,setSelectedWeeks,n)}/>{n}</label>)}</div>
+      <div className="exam-weeks-picker">{Array.from({length:count},(_,i)=>i+1).map((n)=><label key={n} className={selectedWeeks.includes(n)?"selected":""}><input type="checkbox" checked={selectedWeeks.includes(n)} onChange={()=>toggle(selectedWeeks,setSelectedWeeks,n)}/>{displayWeek(n)}</label>)}</div>
       <div className="schedule-toolbar"><button className="btn primary sm" onClick={save} disabled={!semesterStart || !selectedGroups.length || !selectedWeeks.length}>Применить к выбранным группам</button><button className="btn ghost sm" onClick={()=>setSelectedWeeks([])}>Очистить выбор недель</button></div>
       {message && <div className="notice">{message}</div>}
     </div>
     <h3>Назначенные экзаменационные недели</h3>
     <div className="table-wrap"><table><thead><tr><th>Группа</th><th>Экзаменационные недели</th></tr></thead><tbody>
-      {groups.map((g)=>{const weeks=[...new Set(entries.filter((r)=>String(r.groupId)===String(g.id)).flatMap((r)=>r.weeks || []))].sort((a,b)=>a-b);return <tr key={g.id}><td><b>{g.name}</b></td><td>{weeks.length?weeks.map((n)=><button key={n} className="exam-week-tag" title={`Убрать ${n}-ю неделю у группы ${g.name}`} onClick={()=>removeWeek(g.id,n)}>{n} ×</button>):<span className="muted">Не назначены</span>}</td></tr>;})}
+      {groups.map((g)=>{const weeks=[...new Set(entries.filter((r)=>String(r.groupId)===String(g.id)).flatMap((r)=>r.weeks || []))].sort((a,b)=>a-b);return <tr key={g.id}><td><b>{g.name}</b></td><td>{weeks.length?weeks.map((n)=><button key={n} className="exam-week-tag" title={`Убрать ${displayWeek(n)}-ю неделю у группы ${g.name}`} onClick={()=>removeWeek(g.id,n)}>{displayWeek(n)} ×</button>):<span className="muted">Не назначены</span>}</td></tr>;})}
     </tbody></table></div>
   </div>;
 }
@@ -27673,7 +27676,7 @@ function ReadOnlySchedule({ data, kind, initialViewId = "", initialSpecialtyRout
       : kind === "room"
         ? `/room/${encodeURIComponent(viewId)}`
         : `/specialty/${encodeURIComponent(selSpecialty || "none")}/year/${encodeURIComponent(selYear ?? "")}/group/${encodeURIComponent(viewId)}`;
-    if (window.location.pathname !== target) window.history.replaceState(null, "", target + window.location.search);
+    if (window.location.pathname !== target) workspaceReplace(null, "", target + window.location.search);
   }, [syncUrl, kind, viewId, selSpecialty, selYear]);
 
   const activeDayIndices = (data?.config?.activeDays || [true, true, true, true, true, false, false]).map((on, i) => (on ? i : null)).filter((v) => v !== null);
@@ -27715,7 +27718,7 @@ function ReadOnlySchedule({ data, kind, initialViewId = "", initialSpecialtyRout
     setRoomOverviewLoading(true);
     setRoomOverviewError("");
     setRoomOverview(null);
-    fetch(`/api/public-room-availability?date=${encodeURIComponent(overviewDate)}&period=${roomCheckPeriod}`, {signal:controller.signal,cache:"no-store"})
+    fetch(publicWorkspaceUrl(`/api/public-room-availability?date=${encodeURIComponent(overviewDate)}&period=${roomCheckPeriod}`), {signal:controller.signal,cache:"no-store"})
       .then(async r=>{const body=await r.json();if(!r.ok)throw new Error(body.error||"Не удалось загрузить занятость");return body;})
       .then(body=>setRoomOverview(body))
       .catch(error=>{if(error.name!=="AbortError")setRoomOverviewError(error.message||"Ошибка загрузки");})
@@ -27935,7 +27938,7 @@ function ReadOnlySchedule({ data, kind, initialViewId = "", initialSpecialtyRout
       // v1762: an event may occupy several timetable rows internally. In the
       // public semester view it must still be shown as ONE event occurrence.
       const seenPublicSemesterEvents = new Set();
-      for (const cell of publicDisplayLessons(dayRows.regular).filter(c=>!practice||isPracticeMeeting(c.inst))) {
+      for (const cell of publicDisplayLessons(dayRows.regular).filter(c=>!practice||c.inst?.isScheduleEvent)) {
         if (cell.subOverride?.cancelled) continue;
         if (cell.inst?.isScheduleEvent) {
           const eventSeriesKey = String(cell.inst.eventSeriesId || cell.inst.instId || "");
@@ -28088,10 +28091,10 @@ function ReadOnlySchedule({ data, kind, initialViewId = "", initialSpecialtyRout
           <div className="public-list-title">Направления</div>
           <div className="public-list-block">
             {specialtiesWithGroups.map((sp) => (
-              <div key={sp.id} className="public-list-item" onClick={() => { if (typeof window !== "undefined") window.history.pushState(null, "", `/specialty/${encodeURIComponent(sp.id)}`); setSelSpecialty(sp.id); setStep("year"); }}>{sp.name}</div>
+              <div key={sp.id} className="public-list-item" onClick={() => { if (typeof window !== "undefined") workspacePush(null, "", `/specialty/${encodeURIComponent(sp.id)}`); setSelSpecialty(sp.id); setStep("year"); }}>{sp.name}</div>
             ))}
             {hasUnassigned && (
-              <div className="public-list-item" onClick={() => { if (typeof window !== "undefined") window.history.pushState(null, "", "/specialty/none"); setSelSpecialty(""); setStep("year"); }}>Без специальности</div>
+              <div className="public-list-item" onClick={() => { if (typeof window !== "undefined") workspacePush(null, "", "/specialty/none"); setSelSpecialty(""); setStep("year"); }}>Без специальности</div>
             )}
             {specialtiesWithGroups.length === 0 && !hasUnassigned && (
               <div className="public-dropdown-empty">Группы ещё не заведены</div>
@@ -28109,13 +28112,13 @@ function ReadOnlySchedule({ data, kind, initialViewId = "", initialSpecialtyRout
         <div className="public-view">
           <div className="public-hero">
             <div className="public-crumbs">
-              <span className="crumb-link" onClick={() => { if (typeof window !== "undefined") window.history.pushState(null, "", "/"); setStep("specialty"); }}>Главная</span> / {spName}
+              <span className="crumb-link" onClick={() => { if (typeof window !== "undefined") workspacePush(null, "", "/"); setStep("specialty"); }}>Главная</span> / {spName}
             </div>
             <h1>Год поступления</h1>
           </div>
           <div className="public-list-block">
             {years.map((y) => (
-              <div key={y} className="public-list-item" onClick={() => { if (typeof window !== "undefined") window.history.pushState(null, "", `/specialty/${encodeURIComponent(selSpecialty || "none")}/year/${encodeURIComponent(y)}`); setSelYear(y); setStep("group"); }}>{y} год поступления</div>
+              <div key={y} className="public-list-item" onClick={() => { if (typeof window !== "undefined") workspacePush(null, "", `/specialty/${encodeURIComponent(selSpecialty || "none")}/year/${encodeURIComponent(y)}`); setSelYear(y); setStep("group"); }}>{y} год поступления</div>
             ))}
             {years.length === 0 && <div className="public-dropdown-empty">Для этого направления пока нет групп с годом поступления</div>}
           </div>
@@ -28130,14 +28133,14 @@ function ReadOnlySchedule({ data, kind, initialViewId = "", initialSpecialtyRout
         <div className="public-view">
           <div className="public-hero">
             <div className="public-crumbs">
-              <span className="crumb-link" onClick={() => { if (typeof window !== "undefined") window.history.pushState(null, "", "/"); setStep("specialty"); }}>Главная</span> / <span className="crumb-link" onClick={() => { if (typeof window !== "undefined") window.history.pushState(null, "", `/specialty/${encodeURIComponent(selSpecialty || "none")}`); setStep("year"); }}>{spName}</span> / {selYear} год поступления
+              <span className="crumb-link" onClick={() => { if (typeof window !== "undefined") workspacePush(null, "", "/"); setStep("specialty"); }}>Главная</span> / <span className="crumb-link" onClick={() => { if (typeof window !== "undefined") workspacePush(null, "", `/specialty/${encodeURIComponent(selSpecialty || "none")}`); setStep("year"); }}>{spName}</span> / {selYear} год поступления
             </div>
             <h1>Группа</h1>
           </div>
           <div className="public-list-block">
             {groupsHere.map((g) => (
               <div key={g.id} className="public-list-item" onClick={() => {
-                if (typeof window !== "undefined") window.history.pushState(null, "", `/specialty/${encodeURIComponent(selSpecialty || "none")}/year/${encodeURIComponent(selYear)}/group/${encodeURIComponent(g.id)}`);
+                if (typeof window !== "undefined") workspacePush(null, "", `/specialty/${encodeURIComponent(selSpecialty || "none")}/year/${encodeURIComponent(selYear)}/group/${encodeURIComponent(g.id)}`);
                 setViewId(g.id); setStep("schedule");
               }}>{g.name}</div>
             ))}
@@ -28156,9 +28159,9 @@ function ReadOnlySchedule({ data, kind, initialViewId = "", initialSpecialtyRout
         <div className="public-crumbs">
           {kind === "group" ? (
             <>
-              <span className="crumb-link" onClick={() => { if (typeof window !== "undefined") window.history.pushState(null, "", "/"); setStep("specialty"); }}>Главная</span> /{" "}
-              <span className="crumb-link" onClick={() => { if (typeof window !== "undefined") window.history.pushState(null, "", `/specialty/${encodeURIComponent(selSpecialty || "none")}`); setStep("year"); }}>{selSpecialty ? byId(data.specialties, selSpecialty)?.name : "Без специальности"}</span> /{" "}
-              <span className="crumb-link" onClick={() => { if (typeof window !== "undefined") window.history.pushState(null, "", `/specialty/${encodeURIComponent(selSpecialty || "none")}/year/${encodeURIComponent(selYear)}`); setStep("group"); }}>{selYear} год поступления</span> / {current?.name || ""}
+              <span className="crumb-link" onClick={() => { if (typeof window !== "undefined") workspacePush(null, "", "/"); setStep("specialty"); }}>Главная</span> /{" "}
+              <span className="crumb-link" onClick={() => { if (typeof window !== "undefined") workspacePush(null, "", `/specialty/${encodeURIComponent(selSpecialty || "none")}`); setStep("year"); }}>{selSpecialty ? byId(data.specialties, selSpecialty)?.name : "Без специальности"}</span> /{" "}
+              <span className="crumb-link" onClick={() => { if (typeof window !== "undefined") workspacePush(null, "", `/specialty/${encodeURIComponent(selSpecialty || "none")}/year/${encodeURIComponent(selYear)}`); setStep("group"); }}>{selYear} год поступления</span> / {current?.name || ""}
             </>
           ) : COLLEGE_NAME}
         </div>
@@ -28191,7 +28194,7 @@ function ReadOnlySchedule({ data, kind, initialViewId = "", initialSpecialtyRout
               {matches.map((x) => (
                 <div key={x.id} className="public-dropdown-item"
                   onClick={() => {
-                    if (typeof window !== "undefined") window.history.pushState(null, "", `/${kind === "teacher" ? "teacher" : "group"}/${encodeURIComponent(x.id)}`);
+                    if (typeof window !== "undefined") workspacePush(null, "", `/${kind === "teacher" ? "teacher" : "group"}/${encodeURIComponent(x.id)}`);
                     setViewId(x.id); setPickerOpen(false); setQuery("");
                   }}>
                   <div>{x.name}</div><div className="computer-hint">{byId(data.departments, x.departmentId)?.name || "Без ЦК"}</div>
@@ -28254,7 +28257,7 @@ function ReadOnlySchedule({ data, kind, initialViewId = "", initialSpecialtyRout
               {matches.length === 0 && <div className="public-dropdown-empty">Аудитории не найдены</div>}
               {matches.map((x) => (
                 <div key={x.id} className="public-dropdown-item" onClick={() => {
-                  if (typeof window !== "undefined") window.history.pushState(null, "", `/room/${encodeURIComponent(x.id)}`);
+                  if (typeof window !== "undefined") workspacePush(null, "", `/room/${encodeURIComponent(x.id)}`);
                   setViewId(x.id); setPickerOpen(false); setQuery("");
                 }}>
                   <div>{x.name}</div>
@@ -28289,7 +28292,7 @@ function ReadOnlySchedule({ data, kind, initialViewId = "", initialSpecialtyRout
                 <div className="public-week-nav">
                   <button onClick={() => movePublicWeek(-1)} disabled={publicWeekSelectionEnabled && !publicVisibleWeeks.some((w)=>weekNum && w<weekNum)}>«</button>
                   <span><span className="cal-ico">📅</span> {rangeLabel}</span>
-                  {weekNum && <span className={"week-parity-label " + (weekParity === "odd" ? "odd" : "even")}>{weekNum}-я неделя · {weekParity === "odd" ? "числитель" : "знаменатель"}</span>}
+                  {weekNum && <span className={"week-parity-label " + (weekParity === "odd" ? "odd" : "even")}>{displayWeek(weekNum)}-я неделя · {weekParity === "odd" ? "числитель" : "знаменатель"}</span>}
                   <button className="link-btn" onClick={jumpToPublicCurrentWeek}>{publicWeekSelectionEnabled ? "последняя опубликованная" : "эта неделя"}</button>
                   <button onClick={() => movePublicWeek(1)} disabled={publicWeekSelectionEnabled && !publicVisibleWeeks.some((w)=>weekNum && w>weekNum)}>»</button>
                 </div>
@@ -28381,8 +28384,8 @@ function ReadOnlySchedule({ data, kind, initialViewId = "", initialSpecialtyRout
                             <div className="ev-row"><span className="ev-ico">👤</span> Руководитель: {supervisor}</div>
                             {practiceRoomBookings(practice).filter((b)=>b.date===date).map((b)=><div key={b.id} className="ev-row"><span className="ev-ico">📍</span> {b.period+1} пара ({periodTimeForGroupDay(data, viewId, day, b.period, date)}) · аудитория {byId(data.rooms,b.roomId)?.name||""}</div>)}
                             {practice.note && <div className="ev-row ev-subgroup">{practice.note}</div>}
-                          {[...new Map(lessonsFor(day,date).regular.filter(c=>isPracticeMeeting(c.inst)&&!c.subOverride?.cancelled).map(c=>[c.inst.eventSeriesId||c.inst.instId,c])).values()].map(c=><div key={c.inst.instId} className="public-event"><div className="ev-row ev-subject">Собрание по практике</div><div className="ev-row">{c.inst.eventStartTime}–{c.inst.eventEndTime}</div><div className="ev-row">{instanceTeacherNames(data,c.inst).join(", ")}</div><div className="ev-row">{instanceGroupNames(data,c.inst).join(", ")}</div><div className="ev-row">{assignmentRoomLabel(data,c.a)}</div></div>)}
                           </div>
+                          {[...new Map(lessonsFor(day,date).regular.filter(c=>c.inst?.isScheduleEvent&&!c.subOverride?.cancelled).map(c=>[c.inst.eventSeriesId||c.inst.instId,c])).values()].map(c=><div key={c.inst.instId} className="public-event"><div className="ev-row ev-subject">{c.inst.eventTitle||scheduleEventLabel(c.inst)}</div><div className="ev-row">{c.inst.eventStartTime}–{c.inst.eventEndTime}</div><div className="ev-row">{instanceTeacherNames(data,c.inst).join(", ")}</div><div className="ev-row">{instanceGroupNames(data,c.inst).join(", ")}</div><div className="ev-row">{assignmentRoomLabel(data,c.a)}</div></div>)}
                         </div>
                       );
                     }
@@ -28809,7 +28812,7 @@ export default function App() {
       // are redirected into Intermediate assessment → Debt liquidation so
       // no administrator lands on a dead/hidden page.
       const normalizedRequested = requested === "retakes" ? "attestation" : requested;
-      const adminTab = ADMIN_TABS.some((t) => t.key === normalizedRequested) ? normalizedRequested : "";
+      const adminTab = ADMIN_TABS.some((t) => t.key === normalizedRequested) && !(WORKSPACE_SEMESTER===2&&normalizedRequested==="users") ? normalizedRequested : "";
       const adminScheduleGroupId = adminTab === "schedule" && pathParts[2] === "group" && pathParts[3]
         ? safeDecodeRoutePart(pathParts.slice(3).join("/"))
         : "";
@@ -29021,7 +29024,10 @@ export default function App() {
   const [saveState, setSaveState] = useState("saved"); // saved | dirty | saving | error
   const [lastConfirmedSaveAt, setLastConfirmedSaveAt] = useState(""); // только время ответа сервера, не время клика
   const [newSemesterModal, setNewSemesterModal] = useState(false);
-  const [advanceGroupsOnSemester, setAdvanceGroupsOnSemester] = useState(false);
+  const [advanceGroupsOnSemester, setAdvanceGroupsOnSemester] = useState(true);
+  const [semesterState,setSemesterState]=useState(null);
+  const [semesterBusy,setSemesterBusy]=useState(false);
+  const [semesterError,setSemesterError]=useState("");
   const saveTimer = useRef(null); // legacy/manual save debounce holder
   const pageSaveTimersRef = useRef(new Map());
   const pageSaveRevisionRef = useRef(new Map());
@@ -29220,7 +29226,7 @@ export default function App() {
           sectionBase[field] = base?.[field] ?? [];
           sectionLocal[field] = snapshot?.[field] ?? [];
         }
-        const res = await storageSectionMerge("schedule-data-v2", sectionBase, sectionLocal, {
+        const res = await storageSectionMerge(WORKSPACE_KEY, sectionBase, sectionLocal, {
           userId: currentUser?.id || "",
           by: currentUser?.name || currentUser?.login || "Пользователь",
           scope: "schedule-settings",
@@ -29302,7 +29308,7 @@ export default function App() {
           // Это исключает возврат старых assignment/instances из устаревшего снимка
           // и полностью разрывает источник «мусорных» хвостов ОЧНО/ДО при правке часов.
           const graphRequestId = `graph-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-          const mergedRes = await storageGraphPatch("schedule-data-v2", changes, historyAppend, {
+          const mergedRes = await storageGraphPatch(WORKSPACE_KEY, changes, historyAppend, {
             userId: currentUser?.id || "",
             by: currentUser?.name || currentUser?.login || "Пользователь",
             sessionId: presenceSessionRef.current,
@@ -29396,8 +29402,8 @@ export default function App() {
             deltaOnly: !!scheduleGroupId,
           };
           const mergedRes = scheduleGroupId
-            ? await storageScheduleGroupMerge("schedule-data-v2", scheduleGroupId, scheduleBase, scheduleLocal, scheduleMeta)
-            : await storageScheduleMerge("schedule-data-v2", scheduleBase, scheduleLocal, scheduleMeta);
+            ? await storageScheduleGroupMerge(WORKSPACE_KEY, scheduleGroupId, scheduleBase, scheduleLocal, scheduleMeta)
+            : await storageScheduleMerge(WORKSPACE_KEY, scheduleBase, scheduleLocal, scheduleMeta);
           let mergedProject = mergedRes?.value;
           // v1676 group endpoint returns only the edited group's confirmed slice.
           // Rebuild the local server-base without downloading the whole project.
@@ -29500,7 +29506,7 @@ export default function App() {
             if (Object.prototype.hasOwnProperty.call(baseSnapshot || {}, key)) sectionBase[key] = baseSnapshot[key];
             if (Object.prototype.hasOwnProperty.call(snapshot || {}, key)) sectionLocal[key] = snapshot[key];
           }
-          const mergedRes = await storageSectionMerge("schedule-data-v2", sectionBase, sectionLocal, {
+          const mergedRes = await storageSectionMerge(WORKSPACE_KEY, sectionBase, sectionLocal, {
             userId: currentUser?.id || "",
             by: currentUser?.name || currentUser?.login || "Пользователь",
             scope: scopeTab,
@@ -29546,7 +29552,7 @@ export default function App() {
             if (Object.prototype.hasOwnProperty.call(baseSnapshot || {}, key)) sectionBase[key] = baseSnapshot[key];
             if (Object.prototype.hasOwnProperty.call(snapshot || {}, key)) sectionLocal[key] = snapshot[key];
           }
-          const mergedRes = await storageSectionMerge("schedule-data-v2", sectionBase, sectionLocal, {
+          const mergedRes = await storageSectionMerge(WORKSPACE_KEY, sectionBase, sectionLocal, {
             userId: currentUser?.id || "",
             by: currentUser?.name || currentUser?.login || "Пользователь",
             scope: scopeTab,
@@ -29583,7 +29589,7 @@ export default function App() {
         let baseToken = lastSavedTokenRef.current;
         for (let mergeAttempt = 0; mergeAttempt < 3; mergeAttempt += 1) {
           try {
-            const res = await storageSet("schedule-data-v2", candidateJson, { baseToken, attempts: 1 });
+            const res = await storageSet(WORKSPACE_KEY, candidateJson, { baseToken, attempts: 1 });
             lastSavedJson.current = candidateJson;
             lastSavedTokenRef.current = syncTokenOf(candidate);
             const latestScopeRevision = pageSaveRevisionRef.current.get(scopeTab);
@@ -29617,7 +29623,7 @@ export default function App() {
             return res;
           } catch (e) {
             if (e?.status !== 409) throw e;
-            const remoteRes = await storageGetStrict("schedule-data-v2", { editorCompact: true });
+            const remoteRes = await storageGetStrict(WORKSPACE_KEY, { editorCompact: true });
             if (!remoteRes?.value) throw e;
             const remote = typeof remoteRes.value === "string" ? JSON.parse(remoteRes.value) : remoteRes.value;
             let base = {};
@@ -29695,7 +29701,7 @@ export default function App() {
     const next = normalizeStoredData(response.value);
     next._editorDeferred = response.value._editorDeferred || [];
     setEditorDeferred(next._editorDeferred);
-    storageRememberCellRevisions("schedule-data-v2", response.cellRevisions);
+    storageRememberCellRevisions(WORKSPACE_KEY, response.cellRevisions);
     skipAutosaveRef.current = true;
     latestDataRef.current = next;
     lastSavedJson.current = JSON.stringify(response.value);
@@ -30004,7 +30010,7 @@ export default function App() {
     let cancelled = false;
     (async () => {
       try {
-        const res = await storageGetStrict("schedule-data-v2", { editorCompact: true, attempts: 2, delayMs: 350 });
+        const res = await storageGetStrict(WORKSPACE_KEY, { editorCompact: true, attempts: 2, delayMs: 350 });
         if (cancelled || !res?.value) return;
         const parsed = typeof res.value === "string" ? JSON.parse(res.value) : res.value;
         lastSavedJson.current = typeof res.value === "string" ? res.value : JSON.stringify(res.value);
@@ -30041,7 +30047,7 @@ export default function App() {
       // otherwise read a stale pre-edit server copy and revert the edit.
       if (Date.now() - recentLocalSaveRef.current < 6000) return;
       try {
-        const metaRes = await storageMeta("schedule-data-v2");
+        const metaRes = await storageMeta(WORKSPACE_KEY);
         if (!metaRes) return;
         const remoteToken = String(metaRes.token || metaRes?.meta?.saveId || metaRes?.meta?.at || "");
         if (!remoteToken || remoteToken === lastSavedTokenRef.current) return;
@@ -30088,7 +30094,7 @@ export default function App() {
     }
     if (schedulePatchErrorRef.current && !window.confirm("Есть ошибки сохранения карточек. Перезагрузка данных с сервера отменит эти локальные изменения. Продолжить?")) return;
     try {
-      const res = await storageGet("schedule-data-v2");
+      const res = await storageGet(WORKSPACE_KEY);
       if (res && res.value) { const parsed = typeof res.value === "string" ? JSON.parse(res.value) : res.value; skipAutosaveRef.current = true; setData(normalizeStoredData(parsed)); lastSavedJson.current = typeof res.value === "string" ? res.value : JSON.stringify(res.value); lastSavedTokenRef.current = syncTokenOf(parsed); setLastConfirmedSaveAt(parsed?._syncMeta?.at || new Date().toISOString()); schedulePatchErrorRef.current = ""; setScheduleSaveError(""); dirtyRef.current = false; setSaveState("saved"); }
     } catch { /* ignore */ }
     setRemoteChanged(false);
@@ -30193,10 +30199,10 @@ export default function App() {
     try { await authRequest("logout", {}); }
     catch (error) { setLoadError(error.message); return; }
     presenceLeave(presenceSessionRef.current);
-    window.location.replace("/");
+    window.location.replace(workspaceUrl("/"));
     setRole("student");
     setCurrentUser(null);
-    if (typeof window !== "undefined") window.history.replaceState(null, "", "/");
+    if (typeof window !== "undefined") workspaceReplace(null, "", "/");
   };
 
   const submitCreateFirstUser = async (name, login, pw1, pw2) => {
@@ -30247,7 +30253,7 @@ export default function App() {
     const target = pendingAdminTab === "schedule" && scheduleRouteGroupId
       ? `/admin/schedule/group/${encodeURIComponent(scheduleRouteGroupId)}`
       : `/admin/${pendingAdminTab || "semester"}`;
-    window.history.replaceState(null, "", target);
+    workspaceReplace(null, "", target);
     setPasswordModal(null);
     setPwError("");
   };
@@ -30263,7 +30269,7 @@ export default function App() {
     const target = tab === "schedule" && scheduleRouteGroupId
       ? `/admin/schedule/group/${encodeURIComponent(scheduleRouteGroupId)}`
       : `/admin/${tab}`;
-    if (window.location.pathname !== target) window.history.replaceState(null, "", target);
+    if (window.location.pathname !== target) workspaceReplace(null, "", target);
   }, [role, tab, scheduleRouteGroupId, browserNavApplying]);
   const submitChangePassword = async (oldPw, pw1, pw2) => {
     if (pw1.length < 8) return setPwError("Новый пароль должен быть не короче 8 символов");
@@ -30429,7 +30435,7 @@ export default function App() {
 
   const restoreLatestBackup = async (name) => {
     if (!name) return;
-    const ok = window.confirm("Восстановить рабочее хранилище из этой резервной копии? Текущее состояние перед восстановлением сервер также попытается сохранить в backup.");
+    const ok = window.confirm("Восстановить хранилище из резервной копии? Это общая операция для семестров, присутствующих в копии. Текущее состояние будет сохранено в резервную копию.");
     if (!ok) return;
     setBackupBusy(true);
     try {
@@ -30448,7 +30454,7 @@ export default function App() {
     try {
       const seeded = normalizeStoredData(buildSeed());
       const json = JSON.stringify(seeded);
-      await storageSet("schedule-data-v2", json, { allowCreate: true });
+      await storageSet(WORKSPACE_KEY, json, { allowCreate: true });
       lastSavedJson.current = json;
       skipAutosaveRef.current = true;
       setData(seeded);
@@ -30582,7 +30588,7 @@ export default function App() {
     const task = scheduleCellPatchChainRef.current.catch(() => {}).then(async () => {
       schedulePatchInFlightRef.current += 1;
       try {
-        const res = await storageSchedulePatch("schedule-data-v2", patch, {
+        const res = await storageSchedulePatch(WORKSPACE_KEY, patch, {
           userId: currentUser?.id || "",
           by: currentUser?.name || currentUser?.login || "Пользователь",
           sessionId: presenceSessionRef.current,
@@ -30988,7 +30994,7 @@ export default function App() {
       const conflicts = [];
       for (const week of wanted) {
         const date = dateForWeekDay(base.config, week, Number(a.day));
-        if (!date || !weekDayWithinSemester(base.config, week, Number(a.day)) || isNoClassDate(nextDataContext, date) || [...groups].some((gid)=>!!isGroupOnPractice(nextDataContext, gid, date))) {
+        if (!date || !weekDayWithinSemester(base.config, week, Number(a.day)) || isNoClassDate(nextDataContext, date) || (!inst?.isScheduleEvent && [...groups].some((gid)=>!!isGroupOnPractice(nextDataContext, gid, date)))) {
           conflicts.push(week); continue;
         }
         let bad = false;
@@ -31244,7 +31250,7 @@ export default function App() {
       clearTimeout(saveTimer.current);
       await persistSnapshot(sourceRef, sourceRevision, { manual: true, scopeTab: "__all__" });
       setGenerationStatus("Запускаю расчёт на сервере…");
-      const started = await serverGenerateStart({ storageKey: "schedule-data-v2", groupId, fastMode, weekNumber });
+      const started = await serverGenerateStart({ storageKey: WORKSPACE_KEY, groupId, fastMode, weekNumber });
       const jobId = started?.jobId;
       if (!jobId) throw new Error("Сервер не вернул номер задачи");
       activeGenerationJobRef.current = jobId;
@@ -31296,7 +31302,7 @@ export default function App() {
           continue;
         }
         if (status.status === "running") {
-          if (!lastProgressSeq) setGenerationStatus(weekNumber ? `Сервер собирает ${weekNumber}-ю неделю…` : (groupId ? "Сервер рассчитывает первый пакет…" : "Сервер рассчитывает первый пакет всего расписания…"));
+          if (!lastProgressSeq) setGenerationStatus(weekNumber ? `Сервер собирает ${displayWeek(weekNumber)}-ю неделю…` : (groupId ? "Сервер рассчитывает первый пакет…" : "Сервер рассчитывает первый пакет всего расписания…"));
           continue;
         }
         if (status.status === "canceled") {
@@ -31328,7 +31334,7 @@ export default function App() {
       let canonicalMeta = null;
       if (lastProgressSeq > 0 || manualProtectedIdsRef.current.size > 0) {
         try {
-          const fresh = await storageGetStrict("schedule-data-v2", { attempts: 3, delayMs: 250, editorCompact: true });
+          const fresh = await storageGetStrict(WORKSPACE_KEY, { attempts: 3, delayMs: 250, editorCompact: true });
           const parsedFresh = typeof fresh?.value === "string" ? JSON.parse(fresh.value) : fresh?.value;
           if (parsedFresh?.schedule && typeof parsedFresh.schedule === "object") {
             canonicalSchedule = parsedFresh.schedule;
@@ -31412,13 +31418,13 @@ export default function App() {
       await saveChainRef.current.catch(()=>{});
       await scheduleCellPatchChainRef.current.catch(()=>{});
 
-      const res = await storageUndoPublishedGroupRestore("schedule-data-v2", gid, {
+      const res = await storageUndoPublishedGroupRestore(WORKSPACE_KEY, gid, {
         userId: currentUser?.id || "",
         by: currentUser?.name || currentUser?.login || "Сотрудник",
         sessionId: presenceSessionRef.current,
       });
 
-      const fresh = await storageGetStrict("schedule-data-v2", { attempts: 2, delayMs: 150, editorCompact: true });
+      const fresh = await storageGetStrict(WORKSPACE_KEY, { attempts: 2, delayMs: 150, editorCompact: true });
       const parsedRaw = typeof fresh?.value === "string" ? JSON.parse(fresh.value) : fresh?.value;
       if (!parsedRaw || typeof parsedRaw !== "object") throw new Error("Сервер не вернул восстановленное расписание");
       const restored = normalizeStoredData(parsedRaw);
@@ -31477,7 +31483,7 @@ export default function App() {
       await saveChainRef.current.catch(()=>{});
       await scheduleCellPatchChainRef.current.catch(()=>{});
 
-      const res = await storageRestorePublishedGroup("schedule-data-v2", gid, {
+      const res = await storageRestorePublishedGroup(WORKSPACE_KEY, gid, {
         userId: currentUser?.id || "",
         by: currentUser?.name || currentUser?.login || "Сотрудник",
         sessionId: presenceSessionRef.current,
@@ -31485,7 +31491,7 @@ export default function App() {
 
       // Перечитываем каноническое состояние с сервера целиком: это исключает,
       // что локальный stale group slice снова затрёт восстановленный результат.
-      const fresh = await storageGetStrict("schedule-data-v2", { attempts: 2, delayMs: 150, editorCompact: true });
+      const fresh = await storageGetStrict(WORKSPACE_KEY, { attempts: 2, delayMs: 150, editorCompact: true });
       const parsedRaw = typeof fresh?.value === "string" ? JSON.parse(fresh.value) : fresh?.value;
       if (!parsedRaw || typeof parsedRaw !== "object") throw new Error("Сервер не вернул восстановленное расписание");
       const restored = normalizeStoredData(parsedRaw);
@@ -31536,7 +31542,7 @@ export default function App() {
 
     let baseCurrent = latestDataRef.current || data;
     try {
-      const fresh = await storageGetStrict("schedule-data-v2", { attempts: 2, delayMs: 120, editorCompact: true });
+      const fresh = await storageGetStrict(WORKSPACE_KEY, { attempts: 2, delayMs: 120, editorCompact: true });
       const parsedRaw = typeof fresh?.value === "string" ? JSON.parse(fresh.value) : fresh?.value;
       if (parsedRaw && typeof parsedRaw === "object") {
         const canonical = normalizeStoredData(parsedRaw);
@@ -31955,7 +31961,7 @@ export default function App() {
     setShortcutNote("Публикую и проверяю публичную страницу…");
     let publicationResult = null;
     try {
-      publicationResult = await storagePublicationCommit("schedule-data-v2", {
+      publicationResult = await storagePublicationCommit(WORKSPACE_KEY, {
         // Optimistic publication precondition: if another operator published after
         // this canonical refresh, the server returns 409 instead of rolling their
         // public snapshot back with our stale base.
@@ -32067,7 +32073,7 @@ export default function App() {
     if (!await prepareFullEditor()) return;
     if (!version?.id) return;
     try {
-      const fullVersion = version?.snapshot ? version : await storageVersionGet("schedule-data-v2", version.id);
+      const fullVersion = version?.snapshot ? version : await storageVersionGet(WORKSPACE_KEY, version.id);
       if (!fullVersion?.snapshot) throw new Error("Снимок версии не найден");
       const current = latestDataRef.current;
       const keep = { users: current.users || [], changeHistory: current.changeHistory || [], scheduleVersions: current.scheduleVersions || [], publishedSnapshot: current.publishedSnapshot, publishedAt: current.publishedAt, publishedBy: current.publishedBy };
@@ -32079,76 +32085,23 @@ export default function App() {
     }
   };
 
-  const startNewSemester = async () => {
-    if (!await prepareFullEditor()) return;
-    if (!data || typeof data !== "object") {
-      setShortcutNote("Новый семестр не создан: данные ещё не загружены");
-      setTimeout(() => setShortcutNote(""), 3000);
-      return;
-    }
-    const ok = window.confirm("Начать новый семестр? Текущий семестр будет сначала заархивирован, затем семестровые назначения будут очищены. Справочники и учебные планы останутся.");
-    if (!ok) return;
-    const at = new Date().toISOString();
-    const by = currentUser?.name || currentUser?.login || "Сотрудник";
-    setData((current) => {
-      if (!current || typeof current !== "object") return current;
-      // Архивируем состояние ДО очистки. Справочники, учебные планы и пользователи в архиве
-      // тоже остаются, поэтому при необходимости можно восстановить весь черновик старого семестра.
-      const { users, changeHistory, scheduleVersions, publishedSnapshot, ...archiveData } = current;
-      const archiveSnapshot = JSON.parse(JSON.stringify({ ...archiveData, publishedSnapshot: current.publishedSnapshot, publishedAt: current.publishedAt, publishedBy: current.publishedBy }));
-      const oldRange = current.config?.semesterStart && current.config?.semesterEnd
-        ? `${formatDateDM(current.config.semesterStart)}–${formatDateDM(current.config.semesterEnd)}`
-        : "без заданных дат";
-      const archiveVersion = { id: uid(), at, by, note: `Архив семестра ${oldRange}`, snapshot: archiveSnapshot };
-
-      const nextGroups = (current.groups || []).map((g) => {
-        if (!advanceGroupsOnSemester) return g;
-        const cur = Number(g.curriculumSemester || 1);
-        const max = Number(g.programSemesters || 0);
-        return { ...g, curriculumSemester: max > 0 ? Math.min(cur + 1, max) : cur + 1 };
-      });
-
-      const next = {
-        ...current,
-        // Постоянные справочники и учебные планы сохраняются.
-        groups: nextGroups,
-        // Всё, что назначается именно на семестр, начинается с чистого листа.
-        loads: [],
-        schedule: null,
-        substitutions: [],
-        retakes: [],
-        interimAssessments: [],
-        practices: [],
-        absenceScenarios: [],
-        calendarExceptions: [],
-        groupDayBlocks: [],
-        groupSlotBlocks: [],
-        groupDayFreezes: [],
-        announcements: [],
-        consultations: [],
-        publicIntroText: "",
-        publishedSnapshot: null,
-        publishedWeeks: [],
-        publicWeekSelectionEnabled: false,
-        publishedAt: "",
-        publishedBy: "",
-        config: {
-          ...(current.config && typeof current.config === "object" ? current.config : {}),
-          semesterStart: "",
-          semesterEnd: "",
-          weekParityOverrides: {},
-          holidays: [],
-          calendarExceptions: [],
-        },
-        scheduleVersions: [...(current.scheduleVersions || []), archiveVersion].slice(-40),
-      };
-      return appendHistory(next, "Семестр", "Создан новый семестр", `Предыдущий семестр заархивирован (${oldRange}). Семестровые назначения очищены.${advanceGroupsOnSemester ? " Номер семестра групп увеличен на 1." : " Номера семестров групп не изменялись."}`);
-    });
-    setNewSemesterModal(false);
-    setAdvanceGroupsOnSemester(false);
-    setTab("semester");
-    setShortcutNote("Новый семестр создан. Предыдущий сохранён в «Версиях».");
-    setTimeout(() => setShortcutNote(""), 3500);
+  const openSemesterSwitcher = async () => {
+    setSemesterError("");setSemesterState(null);setNewSemesterModal(true);
+    try { setSemesterState(await semesterStatus()); }
+    catch(e){setSemesterError(e.message);}
+  };
+  const switchSemester = async (target, create=false) => {
+    if(semesterBusy||target===WORKSPACE_SEMESTER&&!create)return;
+    if(generatingRef.current||schedulePatchQueuedRef.current>0||schedulePatchErrorRef.current){setSemesterError("Завершите расчёт и сохранение расписания перед переключением.");return;}
+    setSemesterBusy(true);setSemesterError("");
+    try {
+      await flushEditorChanges();
+      if(savingRef.current||pendingSaveTabsRef.current.size||schedulePatchErrorRef.current)throw new Error("Есть несохранённые изменения. Сначала сохраните их.");
+      if(dirtyRef.current){await persistSnapshot(latestDataRef.current,undefined,{scopeTab:tab,scheduleGroupId:tab==="schedule"?scheduleRouteGroupIdRef.current:""});}
+      if(dirtyRef.current||schedulePatchErrorRef.current||pendingSaveTabsRef.current.size)throw new Error("Не удалось подтвердить сохранение. Переключение отменено.");
+      if(create){await createSecondSemester(advanceGroupsOnSemester);}
+      goToSemester(target,"/admin/semester");
+    } catch(e){setSemesterError(e?.message||"Не удалось переключить семестр.");setSemesterBusy(false);}
   };
 
   return (
@@ -32309,13 +32262,13 @@ export default function App() {
             </div>
           </div>
           <nav>
-            {ADMIN_TABS.filter((t) => !t.superadminOnly || currentUser?.role === "superadmin").map((t) => {
+            {ADMIN_TABS.filter((t) => (!t.superadminOnly || currentUser?.role === "superadmin") && (WORKSPACE_SEMESTER===1 || t.key!=="users")).map((t) => {
               const Icon = t.icon;
               return (
                 <button key={t.key} className={"nav-item" + (tab === t.key ? " active" : "")} onClick={() => {
                   if (typeof window !== "undefined") {
                     const target = `/admin/${t.key}`;
-                    if (window.location.pathname !== target) window.history.pushState(null, "", target);
+                    if (window.location.pathname !== target) workspacePush(null, "", target);
                   }
                   setScheduleRouteGroupId("");
                   setTab(t.key);
@@ -32326,8 +32279,8 @@ export default function App() {
             })}
           </nav>
           <button className="sidebar-exit" onClick={downloadEditorProject} disabled={editorLoading}>Скачать полный проект</button>
-          <button className="sidebar-new-semester" onClick={() => setNewSemesterModal(true)} title="Архивировать текущий семестр и начать новый">
-            <CalendarDays size={16} /><span>Новый семестр</span>
+          <button className="sidebar-new-semester" onClick={openSemesterSwitcher} title="Переключить рабочее пространство без архивирования">
+            <CalendarDays size={16} /><span>{WORKSPACE_SEMESTER} семестр · Новый / выбор</span>
           </button>
           <div className="presence-sidebar">
             <div className="presence-sidebar-title"><span className="presence-dot" /> Сейчас работают — {activeUsers.length}</div>
@@ -32374,14 +32327,15 @@ export default function App() {
 
         {role !== "admin" && (
           <div className="role-bar">
+            <button type="button" className="role-btn" onClick={()=>window.location.assign("/?chooseSemester=1")}>{WORKSPACE_SEMESTER} семестр · выбрать</button>
             {ROLES.map((r) => {
               const Icon = r.icon;
               return (
                 <button key={r.key} className={"role-btn" + (role === r.key ? " on" : "")} onClick={() => {
                   setRole(r.key);
-                  if (r.key === "student") { setPublicTeacherJumpId(""); setPublicRoomJumpId(""); if (typeof window !== "undefined") window.history.pushState(null,"","/"); }
+                  if (r.key === "student") { setPublicTeacherJumpId(""); setPublicRoomJumpId(""); if (typeof window !== "undefined") workspacePush(null,"","/"); }
                   else if (r.key === "teacher") { setPublicRoomJumpId(""); }
-                  else if (r.key === "room") { setPublicTeacherJumpId(""); setPublicGroupReturnId(""); if (typeof window !== "undefined") window.history.pushState(null,"","/rooms"); }
+                  else if (r.key === "room") { setPublicTeacherJumpId(""); setPublicGroupReturnId(""); if (typeof window !== "undefined") workspacePush(null,"","/rooms"); }
                 }}>
                   <Icon size={14} /> {r.label}
                 </button>
@@ -32438,7 +32392,7 @@ export default function App() {
                 const next = String(nextId || "");
                 if (typeof window !== "undefined" && role === "admin" && tab === "schedule") {
                   const target = next ? `/admin/schedule/group/${encodeURIComponent(next)}` : "/admin/schedule";
-                  if (window.location.pathname !== target) window.history.pushState(null, "", target);
+                  if (window.location.pathname !== target) workspacePush(null, "", target);
                 }
                 setScheduleRouteGroupId(next);
               }} />}
@@ -32477,44 +32431,16 @@ export default function App() {
       </div>
 
       {newSemesterModal && (
-        <Modal title="Новый семестр" onClose={() => { setNewSemesterModal(false); setAdvanceGroupsOnSemester(false); }}>
+        <Modal title="Выбор семестра" onClose={() => {if(!semesterBusy)setNewSemesterModal(false);}}>
           <div className="new-semester-modal">
-            <div className="notice warning">
-              Перед очисткой текущее состояние будет автоматически сохранено в разделе <b>«Версии»</b>. Пересборка сайта к этой операции отношения не имеет — она никогда не запускает новый семестр сама.
-            </div>
+            <p>Оба семестра хранятся отдельно. Переключение не очищает и не архивирует расписание, нагрузки, графики или публикации.</p>
             <div className="new-semester-columns">
-              <div>
-                <h3>Останется</h3>
-                <ul>
-                  <li>группы и их профили;</li>
-                  <li>преподаватели, ЦК и типы занятости;</li>
-                  <li>дисциплины, аудитории и остальные справочники;</li>
-                  <li>специальности;</li>
-                  <li><b>учебные планы</b>;</li>
-                  <li>пользователи, история и архив версий.</li>
-                </ul>
-              </div>
-              <div>
-                <h3>Обнулится</h3>
-                <ul>
-                  <li>нагрузка и недельные графики;</li>
-                  <li>расписание и ручные закрепления;</li>
-                  <li>замены, пересдачи и аттестации;</li>
-                  <li>практики и их аудиторные слоты;</li>
-                  <li>сценарии замен;</li>
-                  <li>даты, праздники и исключения семестра;</li>
-                  <li>опубликованное расписание и объявления.</li>
-                </ul>
-              </div>
+              <div><h3>1 семестр</h3><p>Существующий проект без изменений.</p><button className="btn primary" disabled={semesterBusy||WORKSPACE_SEMESTER===1} onClick={()=>switchSemester(1)}>{WORKSPACE_SEMESTER===1?"Открыт сейчас":"Открыть 1 семестр"}</button></div>
+              <div><h3>2 семестр</h3>{semesterState?.secondExists?<><p>Самостоятельное рабочее пространство.</p><button className="btn primary" disabled={semesterBusy||WORKSPACE_SEMESTER===2} onClick={()=>switchSemester(2)}>{WORKSPACE_SEMESTER===2?"Открыт сейчас":"Открыть 2 семестр"}</button></>:semesterState?<><p>Скопировать постоянные списки, учебные планы и настройки звонков. Нагрузки, даты, расписание и назначения начнутся с чистого листа.</p><label className="new-semester-check"><input type="checkbox" checked={advanceGroupsOnSemester} onChange={e=>setAdvanceGroupsOnSemester(e.target.checked)}/><span>Перевести группы на следующий семестр учебного плана</span></label><button className="btn primary" disabled={semesterBusy||WORKSPACE_SEMESTER!==1} onClick={()=>switchSemester(2,true)}>Создать 2 семестр</button></>:<p>Проверка наличия второго семестра…</p>}</div>
             </div>
-            <label className="new-semester-check">
-              <input type="checkbox" checked={advanceGroupsOnSemester} onChange={(e) => setAdvanceGroupsOnSemester(e.target.checked)} />
-              <span><b>Перевести группы на следующий семестр</b><small>Увеличит поле «семестр учебного плана» у каждой группы на 1. По умолчанию выключено.</small></span>
-            </label>
-            <div className="modal-actions">
-              <button className="btn ghost" onClick={() => { setNewSemesterModal(false); setAdvanceGroupsOnSemester(false); }}>Отмена</button>
-              <button className="btn danger" onClick={startNewSemester}>Архивировать и начать новый семестр</button>
-            </div>
+            {semesterError&&<div className="manual-error" role="alert">{semesterError}</div>}
+            {semesterBusy&&<p>Сохранение и переключение…</p>}
+            <div className="modal-actions"><button className="btn ghost" disabled={semesterBusy} onClick={()=>setNewSemesterModal(false)}>Закрыть</button></div>
           </div>
         </Modal>
       )}
@@ -32533,8 +32459,8 @@ export default function App() {
               // v1642: cancelling a direct /admin[/tab] login must leave the
               // admin entry URL completely; clearing only the hash left the
               // pathname intact and caused the login modal to reopen.
-              if (isAdminEntryUrl()) window.history.replaceState(null, "", "/");
-              else if (window.location.hash) window.history.replaceState(null, "", window.location.pathname || "/");
+              if (isAdminEntryUrl()) workspaceReplace(null, "", "/");
+              else if (window.location.hash) workspaceReplace(null, "", window.location.pathname || "/");
             }
           }}
           onSet={submitCreateFirstUser}
@@ -32912,7 +32838,7 @@ function SemesterPanel({ config, setConfig }) {
                 return (
                   <button key={n} className={"week-chip" + (parity === "odd" ? " odd" : " even") + (overridden ? " overridden" : "")}
                     onClick={() => cycleParity(n)} title={overridden ? "Изменено вручную — нажмите ещё раз, чтобы переключить" : "Нажмите, чтобы переключить чётность"}>
-                    <span className="week-chip-num">{n}</span>
+                    <span className="week-chip-num">{displayWeek(n)}</span>
                     <span className="week-chip-label">{parity === "odd" ? "числ." : "знам."}</span>
                   </button>
                 );

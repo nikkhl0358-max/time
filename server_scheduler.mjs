@@ -121,7 +121,7 @@ function isTeacherUnavailable(teacher, day, period, week = null) {
   const key = slotOf(day, period);
   if (!teacher?.availabilityByParity) return !!teacher?.unavailable?.includes(key);
   if (week != null) {
-    const list = Number(week) % 2 === 0 ? (teacher.unavailableEven || []) : (teacher.unavailableOdd || []);
+    const list = (Number(week) + academicWeekOffset) % 2 === 0 ? (teacher.unavailableEven || []) : (teacher.unavailableOdd || []);
     return list.includes(key);
   }
   // Без конкретной недели считаем слот полностью закрытым только если он закрыт
@@ -182,7 +182,7 @@ function visibleWeeksForAssignedOccurrence(data, inst, assignment) {
     if (!date || !weekDayWithinSemester(data.config, week, Number(assignment.day))) continue;
     if (isNoClassDate(data, date)) continue;
     if (!instanceAppliesToDate(data.config, inst, date)) continue;
-    if (streamGroups(inst).some((gid) => !!isGroupOnPractice(data, gid, date))) continue;
+    if (!inst?.isScheduleEvent && streamGroups(inst).some((gid) => !!isGroupOnPractice(data, gid, date))) continue;
     out.push(Number(week));
   }
   return [...new Set(out)].sort((a,b)=>a-b);
@@ -193,8 +193,9 @@ function visibleAssignedWeeksOverlap(data, aInst, aAssignment, bInst, bAssignmen
   if (!aWeeks.size) return false;
   return visibleWeeksForAssignedOccurrence(data, bInst, bAssignment).some((w)=>aWeeks.has(Number(w)));
 }
+let academicWeekOffset = 0;
 function defaultParityForWeek(n) {
-  return n % 2 === 1 ? "odd" : "even";
+  return (Number(n) + academicWeekOffset) % 2 === 1 ? "odd" : "even";
 }
 function weekParityOf(semesterStart, dateStr) {
   const n = weekNumberOf(semesterStart, dateStr);
@@ -3851,7 +3852,7 @@ function generateSchedule(data, prior, perfScope = null) {
   const teacherAvailabilityCache = new Map();
   function teacherAvailabilityProfile(inst) {
     if (inst.isVacancyTeacher) return { slots: activeDays.length * periodsPerDay + 1000, days: activeDays.length + 1000, closedDays: 0 };
-    const parityKey = [...new Set((inst.weeks || []).map((w) => Number(w) % 2 ? "o" : "e"))].sort().join("") || "all";
+    const parityKey = [...new Set((inst.weeks || []).map((w) => (Number(w) + academicWeekOffset) % 2 ? "o" : "e"))].sort().join("") || "all";
     const key = `${inst.teacherId || `vacancy:${inst.instId}`}|${parityKey}`;
     if (teacherAvailabilityCache.has(key)) return teacherAvailabilityCache.get(key);
     const teacher = teacherById[inst.teacherId];
@@ -5783,6 +5784,7 @@ import readline from "node:readline";
 
 function executeSchedulerPayload(payload, preparedData = null) {
   const data = preparedData || normalizeStoredData({ ...buildSeed(), ...(payload.data || {}) });
+  academicWeekOffset = payload.storageKey === "schedule-data-v2-semester-2" ? 17 : Number(data.config?.academicWeekOffset || 0);
   const prior = payload.prior ?? data.schedule ?? null;
   const started = Date.now();
   if (payload.mode === "options") {

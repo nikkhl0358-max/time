@@ -1,6 +1,7 @@
+import { WORKSPACE_KEY } from "./semesterWorkspace.js";
 /** Сохраняет совместное расписание через API, сохраняя конфликты и временные сбои различимыми. */
 import { storageFetch, getEditorDeferred } from "./editorTransport.js";
-export const CLIENT_BUILD_ID = "1897";
+export const CLIENT_BUILD_ID = "1898";
 
 // Замена window.storage (доступной только внутри артефактов Claude) на настоящий
 // backend API. Тот же смысл: get(key) / set(key, value), данные общие для всех.
@@ -145,7 +146,7 @@ export async function storageVersionGet(key, versionId) {
   return data?.version || null;
 }
 
-export async function scheduleArchiveList(key = "schedule-data-v2") {
+export async function scheduleArchiveList(key = WORKSPACE_KEY) {
   const res = await storageFetch(`/api/schedule-archive/${encodeURIComponent(key)}`, { cache: "no-store" });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data?.error || `Не удалось загрузить архив публикаций: HTTP ${res.status}`);
@@ -591,7 +592,7 @@ export async function serverGenerateStart(payload = {}) {
   const res = await storageFetch('/api/schedule/generate', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ storageKey: payload.storageKey || 'schedule-data-v2', groupId: payload.groupId || '', fastMode: !!payload.fastMode, weekNumber: Number(payload.weekNumber || 0) }),
+    body: JSON.stringify({ storageKey: payload.storageKey || WORKSPACE_KEY, groupId: payload.groupId || '', fastMode: !!payload.fastMode, weekNumber: Number(payload.weekNumber || 0) }),
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data?.error || `Не удалось запустить серверный расчёт: HTTP ${res.status}`);
@@ -622,7 +623,7 @@ export async function serverAutoGraphStart(payload = {}) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      storageKey: payload.storageKey || 'schedule-data-v2',
+      storageKey: payload.storageKey || WORKSPACE_KEY,
       groupId: payload.groupId || '',
       overloadMode: payload.overloadMode || 'strict',
       overloadTolerance: Number(payload.overloadTolerance) || 0,

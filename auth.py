@@ -20,7 +20,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 # Публичные GET не содержат рабочего проекта, учётных записей и резервных копий.
 PUBLIC_GET = frozenset({"public_control_status", "public_index", "public_status",
-    "public_room_availability", "public_schedule_shard", "public_bootstrap", "app_build"})
+    "public_room_availability", "public_schedule_shard", "public_bootstrap", "app_build", "semester_status"})
 AUTH_ENDPOINTS = frozenset({"auth_session", "auth_login", "auth_logout", "auth_setup"})
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 LOGIN_WINDOW = 900  # Окно в секундах; ограничитель рассчитан на один production worker.

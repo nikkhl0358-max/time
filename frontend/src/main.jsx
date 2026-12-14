@@ -1,6 +1,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App.jsx";
+import { semesterStatus, goToSemester } from "./semesterWorkspace.js";
 
 class AppErrorBoundary extends React.Component {
   constructor(props) {
@@ -29,8 +30,29 @@ class AppErrorBoundary extends React.Component {
   }
 }
 
+function SemesterEntry(){
+  const params=new URLSearchParams(window.location.search);
+  const choose=params.get('chooseSemester')==='1'||!['1','2'].includes(params.get('semester'));
+  const [status,setStatus]=React.useState(null), [error,setError]=React.useState('');
+  const load=()=>{setError('');semesterStatus().then(setStatus).catch(e=>setError(e.message));};
+  React.useEffect(()=>{if(choose)load();},[choose]);
+  if(!choose)return <App/>;
+  const admin=window.location.pathname.startsWith('/admin')||window.location.hash==='#admin';
+  const target=admin?(window.location.pathname.startsWith('/admin')?window.location.pathname:'/admin'):window.location.pathname;
+  return <main style={{minHeight:'100vh',display:'grid',placeItems:'center',padding:24,fontFamily:'system-ui,sans-serif',color:'#173556'}}>
+    <section style={{width:'min(100%,720px)',background:'white',border:'1px solid #dedbd1',borderRadius:16,padding:28}}>
+      <h1 style={{margin:'0 0 8px'}}>Расписание КТМУ</h1><p style={{margin:'0 0 24px',color:'#586372'}}>Выберите семестр</p>
+      <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(210px,1fr))',gap:12}}>
+        <button style={{padding:20,textAlign:'left',background:'#1e3a5f',color:'white',border:0,borderRadius:10,cursor:'pointer',fontSize:18,fontWeight:700}} onClick={()=>goToSemester(1,target)}>1 семестр<div style={{fontWeight:400,fontSize:13,marginTop:8}}>Существующее расписание</div></button>
+        <button disabled={!status?.secondExists} style={{padding:20,textAlign:'left',background:status?.secondExists?'#1e3a5f':'#e9e9e6',color:status?.secondExists?'white':'#6d7176',border:0,borderRadius:10,cursor:status?.secondExists?'pointer':'default',fontSize:18,fontWeight:700}} onClick={()=>goToSemester(2,target)}>2 семестр<div style={{fontWeight:400,fontSize:13,marginTop:8}}>{status?.secondExists?'Открыть расписание':status?'Ещё не создан. Создаётся в редакторе 1 семестра.':'Проверка…'}</div></button>
+      </div>
+      {error&&<p role="alert">{error} <button onClick={load}>Повторить</button></p>}
+    </section>
+  </main>;
+}
+
 ReactDOM.createRoot(document.getElementById("root")).render(
   <AppErrorBoundary>
-    <App />
+    <SemesterEntry />
   </AppErrorBoundary>
 );

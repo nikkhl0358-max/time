@@ -18,7 +18,7 @@ import schedule_overlay
 import auth_store
 import re
 from collections import OrderedDict
-from datetime import datetime
+from datetime import datetime, date, timedelta
 from flask import Flask, request, jsonify, send_from_directory, Response, g, has_request_context, redirect
 from werkzeug.exceptions import Forbidden
 from auth import install_auth
@@ -37,6 +37,10 @@ DATA_DIR = os.environ.get("DATA_DIR") or ("/data" if "AMVERA" in os.environ else
 LEGACY_DATA_FILE = os.path.join(DATA_DIR, "storage.json")
 SQLITE_PATH = os.environ.get("SQLITE_PATH") or os.path.join(DATA_DIR, "raspisanie.db")
 USE_POSTGRES = bool(os.environ.get("DATABASE_URL", "").strip())
+FIRST_SEMESTER_KEY = "schedule-data-v2"
+SECOND_SEMESTER_KEY = "schedule-data-v2-semester-2"
+SEMESTER_KEYS = (FIRST_SEMESTER_KEY, SECOND_SEMESTER_KEY)
+
 # Shared PostgreSQL transaction lock used by hot-cell writes, full checkpoints
 # and the explicit rollback/export utility. Never take it outside a tx.
 SCHEDULE_PG_ADVISORY_LOCK = 76255214001
@@ -419,7 +423,7 @@ def _latest_nonempty_publication_archive(store_key="schedule-data-v2", limit=80)
     return None
 
 
-def _public_source_project(project):
+def _public_source_project(project, store_key=FIRST_SEMESTER_KEY):
     """Stable heavy source for the public contour.
 
     v1871 emergency guard: if the canonical publishedSnapshot contains ZERO
@@ -433,7 +437,7 @@ def _public_source_project(project):
     published_visible = _public_visible_schedule_count(published)
     working_visible = _public_visible_schedule_count(project)
     if published_visible == 0 and working_visible > 0:
-        recovery = _latest_nonempty_publication_archive("schedule-data-v2")
+        recovery = _latest_nonempty_publication_archive(store_key)
         if recovery and isinstance(recovery.get("snapshot"), dict):
             published = recovery["snapshot"]
 
@@ -782,7 +786,7 @@ def _write_public_status_sidecar(project):
     _public_status_cache = plain
 
 
-def _build_public_payload(project):
+def _build_public_payload(project, store_key=FIRST_SEMESTER_KEY):
     published = project.get("publishedSnapshot")
     public_keys = [
         "config", "specialties", "groups", "teachers", "departments", "subjects",
@@ -793,7 +797,7 @@ def _build_public_payload(project):
     # v1637: source of truth for public contour is the current saved project.
     # publishedSnapshot is retained for history/manual publication workflows,
     # but it must not make the public site lag behind the editor.
-    source = _public_source_project(project)
+    source = _public_source_project(project, store_key)
     public_data = {k: source.get(k) for k in public_keys if k in source}
     if "schedule" in public_data:
         public_data["schedule"] = _filter_schedule_for_public_weeks(project, public_data.get("schedule"))
@@ -809,7 +813,7 @@ def _build_public_payload(project):
         "publicationStatus": _public_publication_status(project),
     }
 
-def _build_public_index_payload(project):
+def _build_public_index_payload(project, store_key=FIRST_SEMESTER_KEY):
     """Shared public dictionaries without the heavyweight schedule itself."""
     published = project.get("publishedSnapshot")
     # v1683: the public landing/index contains only navigation + genuinely shared
@@ -822,7 +826,7 @@ def _build_public_index_payload(project):
         "attestation", "consultations", "announcements", "publishedWeeks",
         "publicWeekSelectionEnabled", "calendarExceptions",
     ]
-    source = _public_source_project(project)
+    source = _public_source_project(project, store_key)
     public_data = {k: source.get(k) for k in public_keys if k in source}
     # normalizePublicStoredData on the client expects a schedule object to exist;
     # keep a deliberately empty shell until the selected shard arrives.
@@ -1052,9 +1056,9 @@ def _instance_weeks_py(config, inst):
         return list(range(1, total + 1))
     # Client parity is semester-week parity; odd/even are enough for public trimming.
     if pattern == "odd":
-        return [n for n in range(1, total + 1) if n % 2 == 1]
+        return [n for n in range(1, total + 1) if (n + int(config.get("academicWeekOffset") or 0)) % 2 == 1]
     if pattern == "even":
-        return [n for n in range(1, total + 1) if n % 2 == 0]
+        return [n for n in range(1, total + 1) if (n + int(config.get("academicWeekOffset") or 0)) % 2 == 0]
     return list(range(1, total + 1))
 
 
@@ -1160,7 +1164,7 @@ def _instance_visible_weeks_for_assignment_py(project, inst, assignment):
             if start and end and start <= d <= end:
                 on_practice = True
                 break
-        if on_practice:
+        if on_practice and not inst.get("isScheduleEvent"):
             continue
 
         out.append(int(week))
@@ -2281,18 +2285,22 @@ def load_store():
         if USE_POSTGRES:
             # If the base disappeared or changed type, never ignore durable
             # deltas and present an empty/stale timetable as a valid project.
-            cells, marker = schedule_overlay.read_overlay(conn, "schedule-data-v2")
-            if cells or marker is not None:
-                parsed["schedule-data-v2"] = schedule_overlay.materialize(
-                    parsed.get("schedule-data-v2"), cells, marker,
-                )
+            for workspace_key in SEMESTER_KEYS:
+                cells, marker = schedule_overlay.read_overlay(conn, workspace_key)
+                if cells or marker is not None:
+                    parsed[workspace_key] = schedule_overlay.materialize(parsed.get(workspace_key), cells, marker)
     finally:
         conn.close()
+    second = parsed.get(SECOND_SEMESTER_KEY)
+    if isinstance(second, dict):
+        second["config"] = {**(second.get("config") or {}), "academicWeekOffset": 17}
+        if isinstance(second.get("publishedSnapshot"), dict):
+            snapshot = second["publishedSnapshot"]
+            snapshot["config"] = {**(snapshot.get("config") or {}), "academicWeekOffset": 17}
     # v1712: migrate old embedded version snapshots lazily on the first read.
     # This is non-destructive: snapshot bytes are inserted before the compact
     # project value replaces the old row.
-    working = parsed.get("schedule-data-v2")
-    if isinstance(working, dict) and any(isinstance(x, dict) and isinstance(x.get("snapshot"), dict) for x in (working.get("scheduleVersions") or [])):
+    if any(isinstance(parsed.get(k), dict) and any(isinstance(x, dict) and isinstance(x.get("snapshot"), dict) for x in (parsed[k].get("scheduleVersions") or [])) for k in SEMESTER_KEYS):
         parsed = _replace_sqlite_store(parsed, durable=True)
     _store_cache["mtime"] = None
     _store_cache["store"] = parsed
@@ -2338,38 +2346,33 @@ def _latest_valid_backup_for_key(key):
 
 
 def _store_with_snapshots_for_backup(store):
-    """Hydrate external publication snapshots into a portable JSON backup."""
-    # All mutations below replace dictionaries / scheduleVersions rows.  A deep
-    # copy of an entire 55+ MiB project needlessly duplicates hundreds of MiB
-    # of nested Python objects in the periodic backup worker.
+    """Hydrate portable version snapshots for each independent semester."""
     out = dict(store)
-    value = out.get("schedule-data-v2")
-    if not isinstance(value, dict) or not isinstance(value.get("scheduleVersions"), list) or not (USE_POSTGRES or os.path.exists(SQLITE_PATH)):
+    if not (USE_POSTGRES or os.path.exists(SQLITE_PATH)):
         return out
     conn = _sqlite_connect()
     try:
-        rows = conn.execute("SELECT version_id, snapshot_json FROM publication_snapshots WHERE store_key=?", ("schedule-data-v2",)).fetchall()
+        for workspace_key in SEMESTER_KEYS:
+            value = out.get(workspace_key)
+            if not isinstance(value, dict) or not isinstance(value.get("scheduleVersions"), list):
+                continue
+            rows = conn.execute("SELECT version_id, snapshot_json FROM publication_snapshots WHERE store_key=?", (workspace_key,)).fetchall()
+            snapshots = {}
+            for version_id, payload in rows:
+                try: snapshots[str(version_id)] = json.loads(payload)
+                except Exception: continue
+            hydrated = []
+            for raw in value.get("scheduleVersions") or []:
+                if not isinstance(raw, dict): continue
+                row = dict(raw)
+                vid = str(row.get("id") or "")
+                if not isinstance(row.get("snapshot"), dict) and vid in snapshots:
+                    row["snapshot"] = snapshots[vid]
+                    row["hasSnapshot"] = True
+                hydrated.append(row)
+            out[workspace_key] = {**value, "scheduleVersions": hydrated}
     finally:
         conn.close()
-    snapshots = {}
-    for version_id, payload in rows:
-        try:
-            snapshots[str(version_id)] = json.loads(payload)
-        except Exception:
-            continue
-    hydrated = []
-    for raw in value.get("scheduleVersions") or []:
-        if not isinstance(raw, dict):
-            continue
-        row = dict(raw)
-        vid = str(row.get("id") or "")
-        if not isinstance(row.get("snapshot"), dict) and vid in snapshots:
-            row["snapshot"] = snapshots[vid]
-            row["hasSnapshot"] = True
-        hydrated.append(row)
-    value = dict(value)
-    value["scheduleVersions"] = hydrated
-    out["schedule-data-v2"] = value
     return out
 
 
@@ -2438,15 +2441,15 @@ def _replace_sqlite_store(store, durable=True):
         now = time.time()
         compacted_store = {}
         for key, value in store.items():
-            compacted_store[str(key)] = _project_without_embedded_snapshots(str(key), value, conn=conn) if str(key) == "schedule-data-v2" else value
+            compacted_store[str(key)] = _project_without_embedded_snapshots(str(key), value, conn=conn) if str(key) in SEMESTER_KEYS else value
         for key, value in compacted_store.items():
             payload = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
             conn.execute(
                 "INSERT INTO kv_store(key,value_json,updated_at) VALUES(?,?,?) "
-                "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+                "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at WHERE kv_store.value_json <> excluded.value_json",
                 (str(key), payload, now),
             )
-            if USE_POSTGRES and str(key) == "schedule-data-v2":
+            if USE_POSTGRES and str(key) in SEMESTER_KEYS:
                 # All pending manual-cell deltas have been materialized into
                 # this exact full JSON value; clear them in the SAME tx.
                 schedule_overlay.clear_overlay(conn, str(key))
@@ -2468,8 +2471,11 @@ def save_store(store, backup=True, durable=True, refresh_public=True, refresh_st
     # transaction, so readers never observe a half-written project and there is
     # no storage.json temp-file/rename race. JSON backups remain available for
     # human inspection and one-click restore.
-    if isinstance(store.get("schedule-data-v2"), dict):
-        store["schedule-data-v2"] = complete_project(store["schedule-data-v2"])
+    for workspace_key in SEMESTER_KEYS:
+        if isinstance(store.get(workspace_key), dict):
+            store[workspace_key] = complete_project(store[workspace_key])
+    if isinstance(store.get(SECOND_SEMESTER_KEY), dict):
+        store[SECOND_SEMESTER_KEY] = {**store[SECOND_SEMESTER_KEY], "users": []}
     _authorize_user_changes(store)
     os.makedirs(DATA_DIR, exist_ok=True)
     if backup and _storage_exists():
@@ -2509,13 +2515,16 @@ def _save_store_key_fast(key, value, durable=False, revision_map=None, revision_
     the in-process cache.  Backups/public sidecars remain intentionally deferred
     exactly as they were for cell patches.
     """
-    if str(key) == "schedule-data-v2":
+    if str(key) in SEMESTER_KEYS:
         value = complete_project(value)
-        value = _authorize_user_changes({str(key): value})[str(key)]
+        if key == FIRST_SEMESTER_KEY:
+            value = _authorize_user_changes({str(key): value})[str(key)]
+        else:
+            value = {**value, "users": []}
     os.makedirs(DATA_DIR, exist_ok=True)
     revision_map = {str(k): int(v) for k, v in (revision_map or {}).items() if str(k)}
     revision_meta_by_id = revision_meta_by_id or {}
-    if USE_POSTGRES and str(key) == "schedule-data-v2" and revision_map:
+    if USE_POSTGRES and str(key) in SEMESTER_KEYS and revision_map:
         conn = _sqlite_connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -2544,7 +2553,7 @@ def _save_store_key_fast(key, value, durable=False, revision_map=None, revision_
     try:
         conn.execute("PRAGMA synchronous=" + ("FULL" if durable else "NORMAL"))
         conn.execute("BEGIN IMMEDIATE")
-        compacted = _project_without_embedded_snapshots(str(key), value, conn=conn) if str(key) == "schedule-data-v2" else value
+        compacted = _project_without_embedded_snapshots(str(key), value, conn=conn) if str(key) in SEMESTER_KEYS else value
         payload = json.dumps(compacted, ensure_ascii=False, separators=(",", ":"))
         now = time.time()
         conn.execute(
@@ -2800,14 +2809,16 @@ def _auth_merge_existing_hashes(incoming, existing):
     return out
 
 
-def _auth_visible_project(project):
+def _auth_visible_project(project, key=FIRST_SEMESTER_KEY):
     """Overlay current accounts in responses without modifying the global cache."""
-    if not USE_POSTGRES or not isinstance(project, dict) or not has_request_context():
+    if not isinstance(project, dict) or not has_request_context():
+        return project
+    if key == FIRST_SEMESTER_KEY and not USE_POSTGRES:
         return project
     users = getattr(g, "auth_users", None)
     if users is None:
         return project
-    return {**project, "users": copy.deepcopy(users)}
+    return {**project, "users": sanitize_users(users) if key == SECOND_SEMESTER_KEY else copy.deepcopy(users)}
 
 
 def _auth_overlay_store_for_request(store):
@@ -2887,11 +2898,11 @@ def _editor_read_project(key):
         return None
     raw = store[key]
     project = json.loads(raw) if isinstance(raw, str) else raw
-    project = _auth_visible_project(project) if key == "schedule-data-v2" else project
+    project = _auth_visible_project(project, key) if key in SEMESTER_KEYS else project
     conn = _sqlite_connect()
     try:
         row = conn.execute("SELECT updated_at FROM kv_store WHERE key=?", (key,)).fetchone()
-        if USE_POSTGRES and key == "schedule-data-v2":
+        if USE_POSTGRES and key in SEMESTER_KEYS:
             overlay_row = conn.execute(
                 "SELECT updated_at FROM schedule_overlay_meta WHERE store_key=?", (key,)
             ).fetchone()
@@ -2954,7 +2965,7 @@ def editor_export(key):
         portable = _store_with_snapshots_for_backup(store)
         raw = portable[key]
         project = json.loads(raw) if isinstance(raw, str) else raw
-        project = _auth_visible_project(project) if key == "schedule-data-v2" else project
+        project = _auth_visible_project(project, key) if key in SEMESTER_KEYS else project
         if isinstance(project, dict) and "users" in project:
             from editor_transport import sanitize_users
             project = dict(project)
@@ -2998,8 +3009,8 @@ def _editor_compact_project(data):
 
 @app.get("/api/storage/<key>")
 def get_key(key):
-    if key == "schedule-data-v2" and not request.args.get("editor") and request.args.get("full") != "1":
-        return redirect("/api/editor/schedule-data-v2?section=bootstrap", code=307)
+    if key in SEMESTER_KEYS and not request.args.get("editor") and request.args.get("full") != "1":
+        return redirect(f"/api/editor/{key}?section=bootstrap", code=307)
     with _lock:
         store = load_store()
         if key not in store:
@@ -3013,7 +3024,9 @@ def get_key(key):
             backup_name, backup_store = _latest_valid_backup_for_key(key)
             if backup_store is not None:
                 _backup_current_store()
-                save_store(backup_store, backup=False, refresh_public=True)
+                recovered_store = dict(store)
+                recovered_store[key] = backup_store[key]
+                save_store(recovered_store, backup=False, refresh_public=True)
                 return jsonify({
                     "key": key,
                     "value": _editor_compact_project(backup_store[key]) if request.args.get("editor") else backup_store[key],
@@ -3025,10 +3038,12 @@ def get_key(key):
                 "empty": True,
             }), 409
 
-    if key == "schedule-data-v2" and request.args.get("editor") == "1":
+    if key == SECOND_SEMESTER_KEY and not _is_valid_working_value(value):
+        return jsonify(error="Данные второго семестра повреждены; автоматическая замена запрещена"), 409
+    if key in SEMESTER_KEYS and request.args.get("editor") == "1":
         try:
             parsed = json.loads(value) if isinstance(value, str) else value
-            parsed = _auth_visible_project(parsed)
+            parsed = _auth_visible_project(parsed, key)
             # v1758: revisions are transport metadata, not part of the project JSON.
             # Existing exports/backups/publication formats therefore remain unchanged.
             return jsonify({
@@ -3038,9 +3053,9 @@ def get_key(key):
             })
         except Exception:
             pass
-    if key == "schedule-data-v2":
+    if key in SEMESTER_KEYS:
         parsed = json.loads(value) if isinstance(value, str) else value
-        value = _auth_visible_project(parsed)
+        value = _auth_visible_project(parsed, key)
     return jsonify({"key": key, "value": value})
 
 
@@ -3096,7 +3111,7 @@ def get_key_meta(key):
 
 
 
-CURRENT_SCHEDULE_CLIENT_BUILD = 1897
+CURRENT_SCHEDULE_CLIENT_BUILD = 1898
 # Short compatibility grace: during an active scheduling session a tab can lag
 # behind several rapid deploys.  Keep the last three editor builds writable;
 # the UI independently detects the newer build and reloads itself.  Very old
@@ -3149,19 +3164,22 @@ def set_key(key):
     else:
         body = request.get_json(force=True, silent=True) or {}
         incoming_value = body.get("value")
-    if key == "schedule-data-v2" and not _is_valid_working_value(incoming_value):
+    if key in SEMESTER_KEYS and not _is_valid_working_value(incoming_value):
         return jsonify({
             "error": "Пустое или повреждённое значение рабочего расписания отклонено. Существующие данные не изменены."
         }), 422
     # v1681: new canonical writes keep the project as a nested JSON object instead
     # of an escaped JSON string. API readers already support both representations.
-    if key == "schedule-data-v2" and isinstance(incoming_value, str):
+    if key in SEMESTER_KEYS and isinstance(incoming_value, str):
         try:
             incoming_value = json.loads(incoming_value)
         except Exception:
             return jsonify({"error": "Не удалось разобрать данные расписания"}), 422
-    if key == "schedule-data-v2":
+    if key in SEMESTER_KEYS:
         incoming_value = complete_project(incoming_value)
+    if key == SECOND_SEMESTER_KEY:
+        allow_create = False
+        incoming_value = {**incoming_value, "users": []}
     with _lock:
         # Пересборка/перезапуск приложения НИКОГДА не должна молча создавать новое
         # storage.json. Если постоянный диск почему-то не примонтирован или файл пропал,
@@ -3170,6 +3188,8 @@ def set_key(key):
         if not _storage_exists() and not allow_create:
             return jsonify({"error": "Хранилище отсутствует. Автосохранение заблокировано, чтобы не затереть данные после пересборки."}), 409
         store = load_store()
+        if key == SECOND_SEMESTER_KEY and key not in store:
+            return jsonify(error="Создайте второй семестр через выбор семестров"), 409
 
         # v145.4: optimistic concurrency control. Клиент передаёт токен версии,
         # от которой он редактировал. Если за это время другой сотрудник уже сохранил
@@ -3197,7 +3217,7 @@ def set_key(key):
         # disappear/reappear in waves between administrators. Schedule mutations
         # must go through the atomic schedule endpoints below. Explicit first-time
         # creation is the only generic-write exception.
-        if key == "schedule-data-v2" and key in store:
+        if key in SEMESTER_KEYS and key in store:
             try:
                 remote_existing = json.loads(store[key]) if isinstance(store[key], str) else store[key]
             except Exception:
@@ -3206,7 +3226,7 @@ def set_key(key):
                 incoming_value = preserve_deferred_sections(incoming_value, remote_existing)
                 if "schedule" in remote_existing and not allow_create:
                     incoming_value["schedule"] = remote_existing.get("schedule")
-                if "users" in incoming_value and "users" in remote_existing:
+                if key == FIRST_SEMESTER_KEY and "users" in incoming_value and "users" in remote_existing:
                     canonical_users = _auth_current_users() if USE_POSTGRES else remote_existing["users"]
                     incoming_value["users"] = merge_users_preserve_hashes(incoming_value["users"], canonical_users)
         store[key] = incoming_value
@@ -3220,6 +3240,85 @@ def set_key(key):
         return jsonify({"key": key, "ok": True, "token": str(meta.get("saveId") or meta.get("at") or "")})
     return jsonify({"key": key, "value": store[key]})
 
+
+
+
+# ===== Independent semester workspaces =====
+_SEMESTER_LISTS = ("groups", "teachers", "departments", "specialties", "subjects", "rooms", "lessonTypes", "employmentTypes", "roomTypes", "roomSizes", "curriculumPlan", "hoursPlan", "attestationTypes")
+_SEMESTER_EMPTY_LISTS = ("loads", "substitutions", "retakes", "interimAssessments", "debtLiquidations", "practices", "absenceScenarios", "calendarExceptions", "groupDayBlocks", "groupSlotBlocks", "groupDayFreezes", "groupScheduleFreezes", "examWeeks", "examSchedule", "announcements", "consultations", "scheduleVersions", "changeHistory", "publishedWeeks", "users")
+
+def _second_semester_seed(first, advance_groups=True):
+    """Whitelist persistent lists; never clone the first semester's placements."""
+    result = {k: copy.deepcopy(first.get(k) or []) for k in _SEMESTER_LISTS}
+    result.update({k: [] for k in _SEMESTER_EMPTY_LISTS})
+    cfg = copy.deepcopy(first.get("config") or {})
+    cfg.update(academicWeekOffset=17, semesterStart="", semesterEnd="", weekParityOverrides={}, holidays=[], shortenedDates=[], calendarExceptions=[])
+    result["config"] = cfg
+    result.update(schedule=None, graphState={}, publishedSnapshot=None, publishedAt="", publishedBy="", publicIntroText="", publicWeekSelectionEnabled=False)
+    if advance_groups:
+        for group in result["groups"]:
+            if not isinstance(group,dict): continue
+            try:
+                current = int(group.get("curriculumSemester") or 1)
+                maximum = int(group.get("programSemesters") or 0)
+            except (TypeError, ValueError): continue
+            group["curriculumSemester"] = min(current+1, maximum) if maximum>0 else current+1
+    at=datetime.utcnow().isoformat(timespec="milliseconds")+"Z"
+    result["_syncMeta"]={"at":at,"saveId":"semester-2-"+uuid.uuid4().hex,"scope":"semester-create"}
+    return result
+
+@app.get("/api/semesters")
+def semester_status():
+    with _lock:
+        store=load_store()
+        return jsonify(firstExists=_is_valid_working_value(store.get(FIRST_SEMESTER_KEY)),secondExists=_is_valid_working_value(store.get(SECOND_SEMESTER_KEY)))
+
+@app.post("/api/semesters/second")
+def semester_create_second():
+    body=request.get_json(silent=True) or {}
+    with _lock:
+        store=load_store()
+        if SECOND_SEMESTER_KEY in store:
+            if not _is_valid_working_value(store[SECOND_SEMESTER_KEY]):
+                return jsonify(error="Второй семестр уже существует, но повреждён; перезапись запрещена"),409
+            return jsonify(ok=True,created=False)
+        first=store.get(FIRST_SEMESTER_KEY)
+        if isinstance(first,str): first=json.loads(first)
+        if not isinstance(first,dict) or not first:
+            return jsonify(error="Первый семестр не найден"),409
+        seed=_second_semester_seed(first,body.get("advanceGroups") is not False)
+        # Single INSERT/update of the new key; never replace the first row.
+        _save_store_key_fast(SECOND_SEMESTER_KEY,seed,durable=True)
+    return jsonify(ok=True,created=True)
+
+def _second_public_requested():
+    return request.args.get("semester") == "2"
+
+def _second_public_working():
+    with _lock:
+        store=load_store()
+        value=store.get(SECOND_SEMESTER_KEY)
+        if isinstance(value,str): value=json.loads(value)
+        if not isinstance(value,dict): return None
+        result=dict(value)
+        first=store.get(FIRST_SEMESTER_KEY) or {}
+        if isinstance(first,str): first=json.loads(first)
+        result["users"]=[None]*len(first.get("users") or [])
+        # Unpublished draft assignments, practices and exams are not public.
+        if not isinstance(result.get("publishedSnapshot"),dict):
+            for k in _SEMESTER_EMPTY_LISTS:
+                if k!="users":result[k]=[]
+            result["schedule"]=None
+            result["publicIntroText"]=""
+        return result
+
+def _second_public_response(kind):
+    project=_second_public_working()
+    if not project: return jsonify(error="Второй семестр ещё не создан"),404
+    if kind=="status":
+        return jsonify(publicationStatus=_public_publication_status(project),publishedAt=project.get("publishedAt") or "",publishedBy=project.get("publishedBy") or "")
+    if kind=="index":return jsonify(_build_public_index_payload(project,SECOND_SEMESTER_KEY))
+    return jsonify(_build_public_payload(project,SECOND_SEMESTER_KEY))
 
 
 @app.get("/api/public-control")
@@ -3244,6 +3343,8 @@ def public_index():
         resp = jsonify(_public_paused_payload())
         resp.headers["Cache-Control"] = "no-store"
         return resp
+    if _second_public_requested():
+        return _second_public_response("index")
     """Serve prebuilt public dictionaries without parsing storage.json."""
     try:
         rebuild_index = not (os.path.exists(PUBLIC_INDEX_FILE) and os.path.exists(PUBLIC_INDEX_META_FILE))
@@ -3292,6 +3393,8 @@ def public_status():
         resp = jsonify(_public_paused_payload())
         resp.headers["Cache-Control"] = "no-store"
         return resp
+    if _second_public_requested():
+        return _second_public_response("status")
     """Tiny fast publication state; hot path never parses the full timetable."""
     try:
         if not os.path.exists(PUBLIC_STATUS_FILE):
@@ -3326,7 +3429,12 @@ def public_room_availability():
             raise ValueError("invalid period")
     except (ValueError, TypeError):
         return jsonify({"error": "Некорректная дата или номер пары"}), 400
-    project, marker = _public_project_for_shard()
+    if _second_public_requested():
+        second = _second_public_working()
+        project = _public_source_project(second, SECOND_SEMESTER_KEY) if second else None
+        marker = _public_marker(second) if second else ""
+    else:
+        project, marker = _public_project_for_shard()
     if not project:
         return jsonify({"error": "Расписание не опубликовано"}), 404
     cfg = project.get("config") or {}
@@ -3457,6 +3565,23 @@ def public_schedule_shard(kind, entity_id):
             scope = "semester"
             week = 0
 
+        if _second_public_requested():
+            working = _second_public_working()
+            if not working:
+                return jsonify(error="Второй семестр ещё не создан"),404
+            project = _public_source_project(working, SECOND_SEMESTER_KEY)
+            rows=project.get({"group":"groups","teacher":"teachers","room":"rooms"}[kind]) or []
+            if not any(isinstance(row,dict) and str(row.get("id"))==str(entity_id) for row in rows):
+                return jsonify(error="Объект не найден"),404
+            total=_total_semester_weeks_py(project.get("config") or {})
+            published_weeks=set(range(1,total+1)) if project.get("publicWeekSelectionEnabled") is not True else {int(x) for x in project.get("publishedWeeks") or [] if str(x).isdigit()}
+            if scope=="week" and week not in published_weeks:
+                return jsonify(error="Неделя не опубликована"),404
+            schedule=_build_public_schedule_shard(project,kind,entity_id)
+            if scope=="week":schedule=_public_schedule_shard_for_week(project,schedule,week)
+            payload={"schedule":schedule,"dataPatch":_public_entity_data_patch(project,schedule.get("instances") or []),"marker":_public_marker(working),"kind":kind,"id":str(entity_id),"scope":scope}
+            if scope=="week":payload["week"]=week
+            return jsonify(payload)
         manifest = _load_public_shard_manifest()
         # v1870: derived teacher/group shard files are disposable. If their code
         # schema changed, point the SAME publication at a fresh lazy namespace.
@@ -3523,6 +3648,8 @@ def public_bootstrap():
         resp = jsonify(_public_paused_payload())
         resp.headers["Cache-Control"] = "no-store"
         return resp
+    if _second_public_requested():
+        return _second_public_response("bootstrap")
     """Very fast public payload served from a publication-only sidecar."""
     try:
         # First request after an old deploy may not have the sidecar yet. Build it once.
@@ -4119,7 +4246,7 @@ def schedule_placement_options():
 
         def _week_parity(n):
             override = parity_overrides.get(str(n), parity_overrides.get(n)) if isinstance(parity_overrides, dict) else None
-            return str(override or ("odd" if int(n) % 2 == 1 else "even"))
+            return str(override or ("odd" if (int(n) + int(config.get("academicWeekOffset") or 0)) % 2 == 1 else "even"))
 
         def _instance_hits_requested_week(inst):
             if not isinstance(inst, dict):
@@ -4507,6 +4634,8 @@ def storage_section_merge(key):
     meta = body.get("meta") or {}
     if not isinstance(base, dict) or not isinstance(local, dict):
         return jsonify({"error": "Неверный формат данных страницы"}), 400
+    if key == SECOND_SEMESTER_KEY and "users" in local:
+        return jsonify(error="Управление общими пользователями доступно в первом семестре"),403
     with _lock:
         if not _storage_exists():
             return jsonify({"error": "Хранилище отсутствует"}), 409
@@ -4632,7 +4761,7 @@ def _load_graph_pairs_for_week_py(project, load, week):
         overrides = cfg.get("weekParityOverrides") or {}
         parity = overrides.get(str(week), overrides.get(week))
         if parity not in ("odd", "even"):
-            parity = "odd" if week % 2 == 1 else "even"
+            parity = "odd" if (week + int(cfg.get("academicWeekOffset") or 0)) % 2 == 1 else "even"
         return pairs if parity == pattern else 0.0
     return pairs
 
@@ -5724,7 +5853,7 @@ def _group_period_clock_range_py(project, group_id, day, period, week=None):
     if group:
         parity = None
         try:
-            parity = "odd" if int(week) % 2 == 1 else "even" if int(week) > 0 else None
+            parity = "odd" if (int(week) + int(config.get("academicWeekOffset") or 0)) % 2 == 1 else "even" if int(week) > 0 else None
         except Exception:
             parity = None
         if parity:
@@ -7864,6 +7993,10 @@ def storage_publication_commit(key):
     # reverse-proxy/availability monitors cannot time out while a large timetable is
     # being serialised. The browser polls /api/public-status until publishedAt matches.
     marker = _public_marker(public_build_project)
+    if key == SECOND_SEMESTER_KEY:
+        try: _archive_publication_insert_py(key,version,snapshot,publish_change)
+        except Exception: app.logger.exception("second semester publication archive append failed")
+        return jsonify(ok=True,accepted=True,pending=False,publicReady=True,token=save_id,versionId=version.get("id"),publishedWeeks=cleaned,publishedAt=public_build_project.get("publishedAt") or "",marker=marker)
 
     def activate_publication_async():
         try:
@@ -8015,6 +8148,8 @@ def storage_publish_weeks(key):
         }
 
     marker = _public_marker(public_build_project)
+    if key == SECOND_SEMESTER_KEY:
+        return jsonify(ok=True,accepted=True,pending=False,publicReady=True,weeks=cleaned,token=save_id,publishedAt=at,publishedBy=project.get("publishedBy"),marker=marker)
 
     def activate_weeks_async():
         try:
@@ -8391,6 +8526,11 @@ def storage_backup_restore(name):
     if not _is_valid_working_value(candidate.get("schedule-data-v2")):
         return jsonify({"error": "backup does not contain valid working data"}), 422
     with _lock:
+        current = load_store()
+        if SECOND_SEMESTER_KEY in current and SECOND_SEMESTER_KEY not in candidate:
+            candidate[SECOND_SEMESTER_KEY] = current[SECOND_SEMESTER_KEY]
+        if SECOND_SEMESTER_KEY in candidate and not _is_valid_working_value(candidate[SECOND_SEMESTER_KEY]):
+            return jsonify(error="Резервная копия второго семестра повреждена"),422
         _backup_current_store()
         save_store(candidate, backup=False, refresh_public=True)
     return jsonify({"ok": True, "restored": name, "storage": "sqlite"})

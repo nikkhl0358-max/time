@@ -1,3 +1,4 @@
+import { WORKSPACE_KEY, publicWorkspaceUrl } from "./semesterWorkspace.js";
 /** Откладывает тяжёлые разделы, сохраняя отличие «не загружено» от намеренного удаления. */
 export const EDITOR_SECTIONS = Object.freeze(['loads', 'schedule', 'graphState', 'publishedSnapshot', '_groupRestoreUndo']);
 const TAB_SECTIONS_MAP = {
@@ -53,6 +54,7 @@ export function storageFetch(url, options = {}) {
   if (method === 'GET' && /^\/api\/storage\//.test(url)) {
     url += `${url.includes('?') ? '&' : '?'}editor=1`;
   }
+  if (/^\/api\/public-/.test(url)) url = publicWorkspaceUrl(url);
   return fetch(url, { ...options, headers: editorRequestHeaders(options.headers) });
 }
 
@@ -100,11 +102,11 @@ async function editorResponse(url) {
   }
 }
 
-export function editorBootstrapGet(key = 'schedule-data-v2') {
+export function editorBootstrapGet(key = WORKSPACE_KEY) {
   return editorResponse(`/api/editor/${encodeURIComponent(key)}?section=bootstrap`);
 }
 
-export async function editorHydrate(project, token, wanted, key = 'schedule-data-v2') {
+export async function editorHydrate(project, token, wanted, key = WORKSPACE_KEY) {
   const missing = editorMissingSections(project, wanted);
   const rows = await Promise.all(missing.map(section => editorResponse(
     `/api/editor/${encodeURIComponent(key)}?section=${encodeURIComponent(section)}&token=${encodeURIComponent(token || '')}`
@@ -117,7 +119,7 @@ export async function editorHydrate(project, token, wanted, key = 'schedule-data
   return { value: next, token, cellRevisions: Object.assign({}, ...rows.map(row => row.cellRevisions || {})) };
 }
 
-export async function editorExportDownload(key = 'schedule-data-v2') {
+export async function editorExportDownload(key = WORKSPACE_KEY) {
   const response = await storageFetch(`/api/editor/${encodeURIComponent(key)}/export`, { cache: 'no-store' });
   if (!response.ok) throw new Error(`Не удалось скачать проект: HTTP ${response.status}`);
   const url = URL.createObjectURL(await response.blob());
