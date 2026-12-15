@@ -10812,6 +10812,7 @@ function scheduleEventKind(inst) {
   if (isPracticeMeeting(inst)) return "practice_meeting";
   const raw = String(inst?.eventKind || inst?.eventType || "event").toLowerCase();
   if (raw === "practice_meeting") return "practice_meeting";
+  if (raw === "consultation") return "consultation";
   if (raw === "external_class") return "external_class";
   if (["courses", "course", "курсы"].includes(raw)) return "courses";
   if (["review", "просмотр"].includes(raw)) return "review";
@@ -10820,7 +10821,7 @@ function scheduleEventKind(inst) {
 
 function scheduleEventLabel(inst) {
   const kind = scheduleEventKind(inst);
-  return kind === "practice_meeting" ? "Собрание по практике" : kind === "external_class" ? "Занятие заочников" : kind === "courses" ? "Курсы" : kind === "review" ? "Просмотр" : "Мероприятие";
+  return kind === "consultation" ? "Консультация" : kind === "practice_meeting" ? "Собрание по практике" : kind === "external_class" ? "Занятие заочников" : kind === "courses" ? "Курсы" : kind === "review" ? "Просмотр" : "Мероприятие";
 }
 function scheduleEventStyleSuffix(inst) {
   const kind = scheduleEventKind(inst);
@@ -11232,7 +11233,7 @@ function ScheduleEventModal({ initialDraft, groups, teachers, rooms, totalWeeks,
   return <Modal title={draft.instId ? `Редактировать — ${scheduleEventLabel(draft)}` : "Новое мероприятие"} modalClass="schedule-event-modal" onClose={onClose}>
     <div className="event-editor-body">
       <div className="event-editor-grid event-editor-kind-grid">
-        <label className="field"><span>Тип</span><select value={draft.eventKind||"event"} onChange={(e)=>update("eventKind",e.target.value)}>{initialDraft.eventKind==="practice_meeting"&&<option value="practice_meeting">Собрание по практике</option>}<option value="event">Мероприятие</option><option value="review">Просмотр</option><option value="courses">Курсы</option><option value="external_class">Пара для заочников</option></select></label>
+        <label className="field"><span>Тип</span><select value={draft.eventKind||"event"} onChange={(e)=>update("eventKind",e.target.value)}>{initialDraft.eventKind==="practice_meeting"&&<option value="practice_meeting">Собрание по практике</option>}<option value="event">Мероприятие</option><option value="consultation">Консультация</option><option value="review">Просмотр</option><option value="courses">Курсы</option><option value="external_class">Пара для заочников</option></select></label>
         <label className="field"><span>Название</span><input value={draft.title||""} onChange={(e)=>update("title",e.target.value)} placeholder={draft.eventKind==="courses"?"Например: Курсы повышения квалификации":draft.eventKind==="review"?"Например: Просмотр проектов 4 курса":"Например: День открытых дверей"}/></label>
       </div>
       <div className="event-editor-grid">
@@ -16679,13 +16680,14 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
     // same marker while validating the immediate cell patch, so a lesson and an
     // event that STARTS in the middle of that lesson can really be saved in one
     // timetable cell instead of briefly appearing and then being rolled back.
-    const startOverlapPeriods = d.eventKind==="practice_meeting" ? [] : eventStartOverlapPeriods(data.config, d.startTime, data, groupIds, d.day, week);
+    const startOverlapPeriods = ["practice_meeting","consultation"].includes(d.eventKind) ? [] : eventStartOverlapPeriods(data.config, d.startTime, data, groupIds, d.day, week);
 
     const seriesId = String(d.seriesId || `event_series_${Date.now().toString(36)}_${Math.random().toString(36).slice(2,7)}`);
     const oldIds = (sched.instances || [])
       .filter((x)=>x?.isScheduleEvent && String(x.eventSeriesId || x.instId)===seriesId)
       .map((x)=>String(x.instId));
 
+    if(d.eventKind==="consultation"){const conflict=consultationConflict(data,{...d,week,groupIds,teacherIds,roomId},occupiedPeriods,oldIds);if(conflict){window.alert(conflict);return;}}
     const primaryGroupId = groupIds[0] || "";
     const primaryTeacherId = teacherIds[0] || "";
     const newInstances = [];
@@ -27267,7 +27269,51 @@ function PracticeMeetingPanel({data,set,onCellPatch}) {
   </div>;
 }
 
+// Dated consultations are non-educational events, including during exam weeks.
+function consultationConflict(data,d,periods,excludeIds=[]){
+  const date=dateForWeekDay(data.config,d.week,d.day);
+  if(!date || !weekDayWithinSemester(data.config,d.week,d.day) || isNoClassDate(data,date)) return "Выберите рабочую дату семестра.";
+  if(!d.groupIds?.length || !d.teacherIds?.length || !d.roomId) return "Выберите группу, преподавателя и аудиторию из справочника.";
+  const interval=[clockMinutes(d.startTime),clockMinutes(d.endTime)];
+  const sameRoom=(r)=>roomIdsEquivalent(data.rooms,r,d.roomId);
+  for(const exam of data.interimAssessments||[]){
+    if(exam.date!==date || !assessmentIntervalsOverlap(interval,assessmentInterval(exam,data.config)))continue;
+    if(assessmentGroupIds(exam).some(g=>d.groupIds.map(String).includes(String(g))) || [...assessmentTeacherIds(exam),...(exam.commissionTeacherIds||[])].some(t=>d.teacherIds.map(String).includes(String(t))) || assessmentRoomIds(exam).some(sameRoom))return "Пересечение с промежуточной аттестацией.";
+  }
+  for(const o of scheduleOccurrences(data,date,date)){
+    if(excludeIds.includes(String(o.inst.instId)) || !periods.includes(Number(o.a.period)))continue;
+    if(d.groupIds.some(g=>belongsToGroup(o.inst,g)) || d.teacherIds.some(t=>instanceTeacherIds(o.inst).includes(String(t))||String(o.teacherId)===String(t)) || assignmentRoomIds(o.a).some(sameRoom))return "Пересечение с расписанием: "+(o.inst.eventTitle||data.subjects.find(x=>x.id===o.inst.subjectId)?.name||"занятие");
+  }
+  for(const period of periods){
+    if(isRoomOnPractice(data,d.roomId,date,period))return "Аудитория занята практикой.";
+    const warnings=[...findDateConflicts(data,{date,period,roomId:d.roomId,includeSchedule:false,includeAssessments:false}),...d.teacherIds.flatMap(teacherId=>findDateConflicts(data,{date,period,teacherId,includeSchedule:false,includeAssessments:false})),...d.groupIds.flatMap(groupId=>findDateConflicts(data,{date,period,groupId,includeSchedule:false,includeAssessments:false}).filter(w=>!w.startsWith("у группы в это время практика")))];
+    if(warnings.length)return warnings[0];
+  }
+  return "";
+}
+function ConsultationEventEditor({data,set,onCellPatch,row,onClose}){
+  const first=row?.inst, a=first&&data.schedule?.assignment?.[first.instId];
+  const [draft,setDraft]=useState(()=>({title:first?.eventTitle||"Консультация",date:a?dateForWeekDay(data.config,first.customWeeks?.[0]||1,a.day):[todayISO(),data.config.semesterStart].sort().pop(),startTime:first?.eventStartTime||"10:00",endTime:first?.eventEndTime||"10:30",groupIds:first?streamGroups(first).map(String):[],teacherIds:first?instanceTeacherIds(first):[],roomId:a?.roomId||""}));
+  const [error,setError]=useState(""),[busy,setBusy]=useState(false);
+  const update=(k,v)=>{setDraft(d=>({...d,[k]:v}));setError("");};
+  const save=async()=>{
+    if(busy)return;
+    const schedule=data.schedule||{instances:[],assignment:{},locked:[],unplaced:[]};
+    const d={...draft,week:weekNumberOf(data.config.semesterStart,draft.date),day:weekdayOf(draft.date)};
+    if(!draft.date || draft.date<todayISO() || !data.config.activeDays?.[d.day] || !draft.title.trim() || clockMinutes(d.startTime)==null || clockMinutes(d.endTime)==null || clockMinutes(d.endTime)<=clockMinutes(d.startTime)){setError("Проверьте дату, название и время консультации.");return;}
+    const old=row?.members||[],oldIds=old.map(x=>String(x.instId));
+    const periods=eventOccupiedPeriods(data.config,d.startTime,d.endTime,data,d.groupIds,d.day,d.week);
+    const conflict=consultationConflict(data,d,periods,oldIds);if(conflict){setError(conflict);return;}
+    const seriesId=row?.id||`event_series_${uid()}`,stamp=Date.now().toString(36),instancesSet={},assignmentSet={};
+    periods.forEach((period,idx)=>{const instId=`${seriesId}__P${period}_${stamp}_${idx}`;instancesSet[instId]={instId,eventSeriesId:seriesId,isScheduleEvent:true,nonEducational:true,eventTitle:d.title.trim(),eventKind:"consultation",eventStartTime:d.startTime,eventEndTime:d.endTime,eventOccupiedPeriods:periods,eventPrimaryPeriod:periods[0],eventStartOverlapPeriods:[],subjectId:"",typeId:"",loadId:"",groupId:d.groupIds[0],groupIds:d.groupIds,streamGroupIds:d.groupIds.slice(1),streamParticipants:d.groupIds.slice(1).map(groupId=>({groupId,subgroup:0,loadId:""})),subgroup:0,teacherId:d.teacherIds[0],teacherIds:d.teacherIds,format:"inperson",weekPattern:"custom",customWeeks:[d.week],manualEvent:true,blockId:seriesId,blockIndex:idx,blockSize:periods.length,blockMode:"event-time-span"};assignmentSet[instId]={day:d.day,period,roomId:d.roomId,extraRoomId:null,half:null,manualEvent:true};});
+    const delta={instancesSet,assignmentSet,instancesRemove:oldIds,assignmentRemove:oldIds,lockedAdd:Object.keys(instancesSet),lockedRemove:oldIds,unplacedRemove:oldIds,unplacedAdd:[],baseById:Object.fromEntries([...old.map(x=>[x.instId,{instance:x,assignment:schedule.assignment?.[x.instId]||null,locked:(schedule.locked||[]).includes(x.instId),unplaced:(schedule.unplaced||[]).includes(x.instId)}]),...Object.keys(instancesSet).map(id=>[id,{instance:null,assignment:null,locked:false,unplaced:false}])])};
+    setBusy(true);setError("");try{await onCellPatch(delta);set("schedule")(prev=>{const base=prev||schedule,assignment={...(base.assignment||{})};oldIds.forEach(id=>delete assignment[id]);return {...base,instances:[...(base.instances||[]).filter(x=>!oldIds.includes(String(x.instId))),...Object.values(instancesSet)],assignment:{...assignment,...assignmentSet},locked:[...new Set([...(base.locked||[]).filter(id=>!oldIds.includes(String(id))),...Object.keys(instancesSet)])],unplaced:(base.unplaced||[]).filter(id=>!oldIds.includes(String(id)))};});onClose();}catch(e){setError(e?.message||"Не удалось сохранить консультацию.");}finally{setBusy(false);}
+  };
+  return <Modal title="Консультация" onClose={()=>{if(!busy)onClose();}}><div className="event-editor-grid"><label className="field"><span>Название / дисциплина</span><input value={draft.title} onChange={e=>update("title",e.target.value)}/></label><label className="field"><span>Дата</span><input type="date" value={draft.date||""} onChange={e=>update("date",e.target.value)}/></label><label className="field"><span>Начало</span><input type="time" value={draft.startTime} onChange={e=>update("startTime",e.target.value)}/></label><label className="field"><span>Окончание</span><input type="time" value={draft.endTime} onChange={e=>update("endTime",e.target.value)}/></label><label className="field"><span>Аудитория</span><SearchableSelect value={draft.roomId} onChange={v=>update("roomId",v)} options={data.rooms.map(r=>({value:r.id,label:r.name}))} placeholder="Выберите аудиторию"/></label></div><EventParticipantPicker title="Группы" items={data.groups} selectedIds={draft.groupIds} onChange={v=>update("groupIds",v)}/><EventParticipantPicker title="Преподаватели" items={data.teachers.slice().sort((a,b)=>a.name.localeCompare(b.name,"ru"))} selectedIds={draft.teacherIds} onChange={v=>update("teacherIds",v)}/><div className="notice">Можно назначать на экзаменационных неделях. В учебную нагрузку не включается.</div>{error&&<div className="manual-error" role="alert">{error}</div>}<div className="modal-actions"><button className="btn ghost" disabled={busy} onClick={onClose}>Отмена</button><button className="btn primary" disabled={busy} onClick={save}>{busy?"Сохранение…":"Сохранить"}</button></div></Modal>;
+}
+
 function EventsRegistry({data,set,onCellPatch}) {
+  const [consultationEditor,setConsultationEditor]=useState(null);
   const [query,setQuery]=useState(""), [busy,setBusy]=useState(false), [error,setError]=useState("");
   const schedule=data.schedule;
   const rows=useMemo(()=>{
@@ -27295,9 +27341,11 @@ function EventsRegistry({data,set,onCellPatch}) {
   };
   const shown=rows.filter(r=>[r.inst.eventTitle,scheduleEventLabel(r.inst),...r.dates,...r.groups,...r.teachers,...r.rooms].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
   return <div className="section"><header className="section-head"><h1>Мероприятия</h1><p>Все мероприятия из рабочего расписания, включая собрания по практике. Одно мероприятие отображается одной строкой, даже если занимает несколько пар. После изменения опубликованной недели опубликуйте её повторно.</p></header>
+    <button className="btn primary" onClick={()=>setConsultationEditor({row:null})}><Plus size={14}/> Назначить консультацию</button>
+    {consultationEditor&&<ConsultationEventEditor data={data} set={set} onCellPatch={onCellPatch} row={consultationEditor.row} onClose={()=>setConsultationEditor(null)}/>}
     <div className="lists-toolbar"><input placeholder="Поиск по названию, группе, преподавателю, аудитории…" value={query} onChange={e=>setQuery(e.target.value)} style={{width:"min(100%, 600px)"}}/><span>Показано: {shown.length} из {rows.length}</span></div>
     {error&&<div className="manual-error" role="alert">{error}</div>}
-    <div className="table-wrap"><table><thead><tr><th>Название / тип</th><th>Дата</th><th>Время</th><th>Группы</th><th>Преподаватели</th><th>Аудитория</th><th>Действия</th></tr></thead><tbody>{shown.map(r=><tr key={r.id}><td><strong>{r.inst.eventTitle||scheduleEventLabel(r.inst)}</strong><div className="muted">{scheduleEventLabel(r.inst)}</div></td><td>{r.dates.map(d=>formatRuDate(d)).join(", ")||"Не размещено"}</td><td>{r.inst.eventStartTime||""}–{r.inst.eventEndTime||""}</td><td>{r.groups.join(", ")||"—"}</td><td>{r.teachers.join(", ")||"—"}</td><td>{r.rooms.join(", ")||"Не назначена"}</td><td><button className="btn danger sm" disabled={busy} onClick={()=>remove(r)}><Trash2 size={14}/> Удалить</button></td></tr>)}</tbody></table>{!shown.length&&<p className="muted">Мероприятия не найдены.</p>}</div></div>;
+    <div className="table-wrap"><table><thead><tr><th>Название / тип</th><th>Дата</th><th>Время</th><th>Группы</th><th>Преподаватели</th><th>Аудитория</th><th>Действия</th></tr></thead><tbody>{shown.map(r=><tr key={r.id}><td><strong>{r.inst.eventTitle||scheduleEventLabel(r.inst)}</strong><div className="muted">{scheduleEventLabel(r.inst)}</div></td><td>{r.dates.map(d=>formatRuDate(d)).join(", ")||"Не размещено"}</td><td>{r.inst.eventStartTime||""}–{r.inst.eventEndTime||""}</td><td>{r.groups.join(", ")||"—"}</td><td>{r.teachers.join(", ")||"—"}</td><td>{r.rooms.join(", ")||"Не назначена"}</td><td>{scheduleEventKind(r.inst)==="consultation"&&<button className="btn ghost sm" disabled={busy} onClick={()=>setConsultationEditor({row:r})}>Изменить</button>}<button className="btn danger sm" disabled={busy} onClick={()=>remove(r)}><Trash2 size={14}/> Удалить</button></td></tr>)}</tbody></table>{!shown.length&&<p className="muted">Мероприятия не найдены.</p>}</div></div>;
 }
 
 function PracticesPanel({ data, set, onCellPatch }) {
