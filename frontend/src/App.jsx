@@ -10557,11 +10557,11 @@ function GraphsPanel({ data, set, onPersistNow, activeUsers = [], currentUser = 
       })
       .reduce((sum, x) => sum + (Number(effectiveCellValue(x, week)) || 0), 0);
     const lectureWeeks = otherLoads
-      .filter((x) => x.subjectId === l.subjectId && lessonTypeKind(x) === "lecture")
+      .filter((x) => x.subjectId === l.subjectId && groupIdsForLoad(x).some(gid=>groupIdsForLoad(l).includes(gid)) && lessonTypeKind(x) === "lecture")
       .flatMap((x) => Array.from({length: totalWeeks}, (_,i)=>i+1).filter((w)=>Number(effectiveCellValue(x,w))>0));
     const firstLecture = lectureWeeks.length ? Math.min(...lectureWeeks) : null;
     const instructionWeeks = otherLoads
-      .filter((x) => x.subjectId === l.subjectId && !["control","credit"].includes(lessonTypeKind(x)))
+      .filter((x) => x.subjectId === l.subjectId && groupIdsForLoad(x).some(gid=>groupIdsForLoad(l).includes(gid)) && !["control","credit"].includes(lessonTypeKind(x)))
       .flatMap((x) => Array.from({length: totalWeeks}, (_,i)=>i+1).filter((w)=>Number(effectiveCellValue(x,w))>0));
     const lastInstruction = instructionWeeks.length ? Math.max(...instructionWeeks) : null;
 
@@ -10585,31 +10585,25 @@ function GraphsPanel({ data, set, onPersistNow, activeUsers = [], currentUser = 
         // лекцию + практику/лабораторную в одной неделе, наоборот, поощряем.
         let score = own * 180 + groupBase * 18 + teacherBase * 42 + sameKindBase * 44 - complementaryBase * 58;
 
-        // v145: график должен быть непрерывным. После первой выбранной недели
-        // следующая базовая пара расширяет уже начатый блок, а не прыгает через
-        // свободную неделю ради небольшой разницы в общей нагрузке.
-        const usedWeeks = Object.keys(wp).filter((k)=>Number(wp[k])>0).map(Number).sort((a,b)=>a-b);
-        if (usedWeeks.length) {
-          const minUsed = usedWeeks[0], maxUsed = usedWeeks[usedWeeks.length - 1];
-          if (own <= 0 && w > minUsed && w < maxUsed) score -= 900; // сначала закрываем дырку
-          else if (own <= 0 && (w === minUsed - 1 || w === maxUsed + 1)) score -= 360; // расширяем блок на соседнюю неделю
-          else if (own <= 0 && (w < minUsed - 1 || w > maxUsed + 1)) {
-            const distance = w < minUsed ? (minUsed - w - 1) : (w - maxUsed - 1);
-            score += 220 + distance * 120; // новый остров — только если иначе нельзя
-          }
-        } else {
-          // Обычные занятия начинаем с более ранних недель. Контрольные/зачёты
-          // ниже всё равно получают отдельный приоритет к концу семестра.
-          if (!["control","credit"].includes(kind)) score += w * 5;
+        // A sparse row should span the semester, not fill consecutive early weeks.
+        const placed=target-left+step;
+        let prefix=0, balanceError=0;
+        for(let i=0;i<eligible.length;i++){
+          prefix+=(Number(wp[eligible[i]])||0)+(eligible[i]===w?step:0);
+          balanceError+=Math.abs(prefix-placed*(i+1)/eligible.length);
         }
-        if (kind === "lecture") score += w * 2.5;
+        if(!["control","credit"].includes(kind))score+=balanceError*20;
         if (kind === "control") score -= w * 7;
         if (kind === "credit") score -= w * 10;
         const participantIds = groupIdsForLoad(l);
-        const capacities = participantIds.map((gid)=>groupWeekCapacity(gid,w));
-        if (capacities.some((c, idx)=>c.freePairs + 1e-9 < step * groupLoadPairWeight(l, participantIds[idx]))) score += 100000;
+        const capacities = participantIds.map(gid=>{
+          const c=groupWeekCapacity(gid,w);
+          const released=loads.filter(x=>linkedIds.has(x.id)&&countsTowardGroupHours(x,gid)).reduce((n,x)=>n+(Number(rawCellValue(x,w))||0)*groupLoadPairWeight(x,gid),0);
+          return Math.max(0,c.capacityPairs-c.factPairs+released-(Number(wp[w])||0)*groupLoadPairWeight(l,gid));
+        });
+        if (capacities.some((free,idx)=>free + 1e-9 < step * groupLoadPairWeight(l,participantIds[idx]))) score += 100000;
         const rawTeacher = teacherRawSlotCapacity(l,w);
-        if (Number.isFinite(rawTeacher) && teacherBase + step > rawTeacher + 1e-9) score += 100000;
+        if (Number.isFinite(rawTeacher) && teacherBase + own + step > rawTeacher + 1e-9) score += 100000;
         candidates.push({w,score});
       }
       // Для «сдваивать/тройка/четвёрка» автографик сразу кладёт блок целиком
@@ -10617,9 +10611,9 @@ function GraphsPanel({ data, set, onPersistNow, activeUsers = [], currentUser = 
       // Пока есть возможность, сначала выдаём первый слой по неделям.
       // Только после этого разрешаем вторую пару. Остаток 0,5 не создаёт
       // отдельный остров: он в первую очередь добавляется к уже занятой неделе.
-      let pool = candidates;
+      let pool = candidates.filter(c=>c.score<100000);
       if (step >= 1) {
-        const firstLayer = candidates.filter((c)=>(Number(wp[c.w]) || 0) < 1);
+        const firstLayer = pool.filter((c)=>(Number(wp[c.w]) || 0) < 1);
         if (firstLayer.length) pool = firstLayer;
 
         // v145.2: если для этой дисциплины уже распределён комплементарный
@@ -10633,7 +10627,7 @@ function GraphsPanel({ data, set, onPersistNow, activeUsers = [], currentUser = 
           if (paired.length) pool = paired.map((c) => ({ ...c, score: c.score - 2000 }));
         }
       } else {
-        const attached = candidates.filter((c)=>(Number(wp[c.w]) || 0) > 0);
+        const attached = pool.filter((c)=>(Number(wp[c.w]) || 0) > 0);
         if (attached.length) pool = attached.map((c)=>({ ...c, score: c.score - 500 }));
       }
       pool.sort((a,b)=>a.score-b.score || a.w-b.w);
@@ -10649,6 +10643,7 @@ function GraphsPanel({ data, set, onPersistNow, activeUsers = [], currentUser = 
     setImportMsg("");
     const anchor = loads.find((l) => l.id === loadId);
     if (!anchor || graphRowLocked(anchor)) return;
+    if(anchor.sequenceId){setImportMsg("У последовательных преподавателей график задаётся этапами; построчное авто не изменяет порядок.");return;}
     const linkedIds = graphLinkedIds(anchor);
     const lectureStream=!!anchor.streamId && isLectureLessonTypeName(byId(lessonTypes,anchor.typeId)?.name) && linkedIds.size>1;
     if (lectureStream) {
@@ -10709,7 +10704,7 @@ function GraphsPanel({ data, set, onPersistNow, activeUsers = [], currentUser = 
       // Для выбранной нагрузки день должен быть доступен всем её группам.
       if (groupIdsForLoad(l).some((gid) => isGroupOnPractice(data, gid, date))) continue;
       for (let period = 0; period < Number(config.periodsPerDay || 0); period++) {
-        if (!isTeacherUnavailable(teacher, day, period, week)) slots++;
+        if (!isTeacherUnavailable(teacher, day, period, week) && ((l.format||"inperson")!=="inperson" || teacher.remoteOnly || !teacherInPersonBlocked(teacher,day,period,[week]))) slots++;
       }
     }
     return slots;
@@ -10855,7 +10850,16 @@ function GraphsPanel({ data, set, onPersistNow, activeUsers = [], currentUser = 
         if (status.status === "done") { payload = status.result; break; }
       }
       if (!payload || !Array.isArray(payload.loads)) throw new Error("Сервер вернул некорректный результат автографика");
-      setLoads(payload.loads);
+      // Merge only calculated graph fields; do not overwrite unrelated load edits.
+      const computed = new Map(payload.loads.map(l=>[String(l.id),l]));
+      const changed = new Set((payload.changedLoadIds || payload.loads.filter(l=>l.graphMode==="smart").map(l=>l.id)).map(String));
+      const baseline = new Map(loads.map(l=>[String(l.id),l]));
+      const graphKey=l=>JSON.stringify([l?.weekPattern,l?.weeklyPairs||{},l?.customWeeks||[],l?.graphMode,!!l?.graphLocked]);
+      setLoads(current=>current.map(l=>{
+        const id=String(l.id),n=computed.get(id),old=baseline.get(id);
+        if(!changed.has(id)||!n||!old||l.graphLocked||l.sequenceId||graphKey(l)!==graphKey(old))return l;
+        return {...l,weekPattern:n.weekPattern,weeklyPairs:n.weeklyPairs,customWeeks:n.customWeeks,graphMode:n.graphMode};
+      }));
       setSmartGraphResult(payload.summary || null);
       setImportMsg("Автографик группы рассчитан на сервере и применён.");
     } catch (e) {
@@ -11026,7 +11030,7 @@ function GraphsPanel({ data, set, onPersistNow, activeUsers = [], currentUser = 
   if (groups.length === 0) return <div className="section"><header className="section-head"><h1>Графики</h1></header><div className="notice">Сначала добавьте хотя бы одну группу в Списках.</div></div>;
 
   return <div className="section">
-    <header className="section-head"><h1>Графики</h1><p><b>Недельный норматив группы — 36 академических часов (подгруппа × 0,5).</b> <b>График отвечает только за количество пар по неделям.</b> Переключение конкретной пары ОЧНО/ДО делается в «Расписании» и не пересчитывает график. Строку, которая уже устраивает, можно зафиксировать кнопкой «Зафиксировать»: автографик и любые автоматические перераспределения не изменят её недели и часы. В недельных ячейках показывается именно число пар; шаг ввода — 0,5 пары. Для потоковой строки цифра относится ко всему потоку один раз: 1 = одна общая пара, 2 = две общие пары. Очные потоки отображаются одной строкой с перечнем групп. Для подгрупп и ДО-потоков данные только справочные: значения автоматически не копируются, не сравниваются и не подсвечиваются. У подгруппы показывается связь с другой подгруппой той же группы по той же дисциплине и виду занятия, даже если преподаватель другой; у ДО-потока прямо в неделе дополнительно видно значение связанных подгрупп/групп этой недели. Автографик строит учебную последовательность: лекции запускают дисциплину, практики и лабораторные идут после начала лекций, обычные занятия распределяются по семестру без бессмысленного сгущения, а контрольные работы, зачёты и ЗчО ставятся после основной части своей дисциплины. Среди логичных вариантов первыми резервируются самые дефицитные преподаватели; при выборе недели учитывается их уже назначенный график по другим группам, чтобы не перегружать одну и ту же неделю.</p></header>
+    <header className="section-head"><h1>Графики</h1><p><b>Недельный норматив группы — 36 академических часов (подгруппа × 0,5).</b> <b>График отвечает только за количество пар по неделям.</b> Переключение конкретной пары ОЧНО/ДО делается в «Расписании» и не пересчитывает график. Строку, которая уже устраивает, можно зафиксировать кнопкой «Зафиксировать»: автографик и любые автоматические перераспределения не изменят её недели и часы. В недельных ячейках показывается именно число пар; шаг ввода — 0,5 пары. Для потоковой строки цифра относится ко всему потоку один раз: 1 = одна общая пара, 2 = две общие пары. Очные потоки отображаются одной строкой с перечнем групп. Для подгрупп и ДО-потоков данные только справочные: значения автоматически не копируются, не сравниваются и не подсвечиваются. У подгруппы показывается связь с другой подгруппой той же группы по той же дисциплине и виду занятия, даже если преподаватель другой; у ДО-потока прямо в неделе дополнительно видно значение связанных подгрупп/групп этой недели. Автографик согласует недельные графики лекций, практик и лабораторных одной группы и дисциплины. Пропорция пар подбирается по объёму часов; предпочтительны совпадающие недели и равномерное распределение по семестру, а контрольные работы, зачёты и ЗчО ставятся после основной части своей дисциплины. Среди логичных вариантов первыми резервируются самые дефицитные преподаватели; при выборе недели учитывается их уже назначенный график по другим группам, чтобы не перегружать одну и ту же неделю.</p></header>
     <div className="lists-toolbar graphs-toolbar-v2">
       <label className="graph-filter-label">Просмотр / назначение</label>
       <select value={viewMode} onChange={(e)=>setViewMode(e.target.value)} style={{width:"auto"}}>
@@ -11064,7 +11068,7 @@ function GraphsPanel({ data, set, onPersistNow, activeUsers = [], currentUser = 
     {importMsg && <div className="import-msg">{importMsg}</div>}
     {smartGraphResult && <div className={`smart-graph-result${smartGraphResult.unplaced ? " has-errors" : " is-ok"}`}>
       <div className="smart-result-main">
-        <div><div className="smart-result-kicker">Контрольный прогон автографика</div><strong>{smartGraphResult.unplaced ? "Есть неразмещённые пары" : "График размещается полностью"}</strong></div>
+        <div><div className="smart-result-kicker">Результат расчёта недельного графика</div><strong>{smartGraphResult.unplaced ? "Есть неразмещённые пары" : "Часы распределены по неделям"}</strong></div>
         <div className="smart-result-stats">
           <div><b>{smartGraphResult.placed}</b><span>размещено</span></div>
           <div className={smartGraphResult.unplaced ? "danger" : ""}><b>{smartGraphResult.unplaced}</b><span>не размещено</span></div>

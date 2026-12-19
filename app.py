@@ -4213,7 +4213,7 @@ def _run_generation_job(job_id, payload, script_path=SCHEDULER_SCRIPT):
                         "elapsed_ms": int(parsed.get("elapsedMs") or round((time.time()-started)*1000)),
                         # v1684: do not pin a second full generated schedule in RAM.
                         # finalPatch has already been committed to canonical storage.
-                        "result": {"ok": True, "saved": True}, "finalPatch": None,
+                        "result": parsed["result"] if script_path == GRAPH_SCHEDULER_SCRIPT else {"ok": True, "saved": True}, "finalPatch": None,
                     })
         except subprocess.TimeoutExpired:
             with _generation_jobs_lock:
@@ -4489,6 +4489,7 @@ def graph_auto_group_start():
 
     payload = {
         "data": data,
+        "storageKey": storage_key,
         "groupId": group_id,
         "overloadMode": str(body.get("overloadMode") or "strict"),
         "overloadTolerance": max(0, float(body.get("overloadTolerance") or 0)),
