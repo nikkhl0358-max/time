@@ -121,20 +121,26 @@ function isTeacherUnavailable(teacher, day, period, week = null) {
   const key = slotOf(day, period);
   if (!teacher?.availabilityByParity) return !!teacher?.unavailable?.includes(key);
   if (week != null) {
-    const list = (Number(week) + academicWeekOffset) % 2 === 0 ? (teacher.unavailableEven || []) : (teacher.unavailableOdd || []);
+    const list = (Number(week) + academicWeekOffset) % 2 === 0 ? (teacher.unavailableEven ?? teacher.unavailable ?? []) : (teacher.unavailableOdd ?? teacher.unavailable ?? []);
     return list.includes(key);
   }
   // Без конкретной недели считаем слот полностью закрытым только если он закрыт
   // и на нечётных, и на чётных неделях.
-  return (teacher.unavailableOdd || []).includes(key) && (teacher.unavailableEven || []).includes(key);
+  return (teacher.unavailableOdd ?? teacher.unavailable ?? []).includes(key) && (teacher.unavailableEven ?? teacher.unavailable ?? []).includes(key);
 }
 function isTeacherUnavailableForWeeks(teacher, day, period, weeks) {
   const list = Array.isArray(weeks) && weeks.length ? weeks : [null];
   return list.some((w) => isTeacherUnavailable(teacher, day, period, w));
 }
 // Ordered teaching blocks and format-specific availability.
-function teacherInPersonBlocked(teacher, day, period) {
-  return !!teacher && (!!teacher.remoteOnly || (teacher.inpersonUnavailable || []).includes(slotOf(day,period)));
+function teacherInPersonBlocked(teacher, day, period, weeks = null) {
+  if (!teacher) return false;
+  if (teacher.remoteOnly) return true;
+  const key = slotOf(day,period), base = teacher.inpersonUnavailable || [];
+  if (!teacher.availabilityByParity) return base.includes(key);
+  const odd = teacher.inpersonUnavailableOdd ?? base, even = teacher.inpersonUnavailableEven ?? base;
+  if (!Array.isArray(weeks) || !weeks.length) return odd.includes(key) || even.includes(key);
+  return weeks.some(w => ((Number(w) + academicWeekOffset) % 2 === 0 ? even : odd).includes(key));
 }
 function teachingSequenceConflict(loadById, inst, day, period, weeks, assignment, instanceById, weeksFor) {
   const row=loadById.get(String(inst.loadId||""));
@@ -1793,7 +1799,7 @@ function canPlace(assignment, instances, rooms, instId, day, period, roomId, ext
   if (!inst) return { ok: false, reason: "Занятие не найдено" };
   if(dataContext){
     const teacher=(dataContext.teachers||[]).find(t=>t.id===inst.teacherId);
-    if(inst.format!=="remote"&&teacherInPersonBlocked(teacher,day,period))return {ok:false,reason:"Преподаватель может вести эту пару только дистанционно"};
+    if(inst.format!=="remote"&&teacherInPersonBlocked(teacher,day,period,weekNumbersForInstance(dataContext.config,inst)))return {ok:false,reason:"Преподаватель может вести эту пару только дистанционно"};
     const row=(dataContext.loads||[]).find(l=>l.id===inst.loadId);
     if(row?.sequenceId && teachingSequenceConflict(new Map(dataContext.loads.map(l=>[String(l.id),l])),inst,day,period,weekNumbersForInstance(dataContext.config,inst),assignment,instanceById,i=>weekNumbersForInstance(dataContext.config,i)))return {ok:false,reason:"Нарушен порядок преподавателей в последовательной нагрузке"};
     if(inst.format!=="remote"&&(dataContext.subjects||[]).find(x=>x.id===inst.subjectId)?.requiresChalkboard&&[roomId,extraRoomId].filter(Boolean).some(id=>!rooms.find(r=>r.id===id)?.hasChalkboard))return {ok:false,reason:"Нужна аудитория с меловой доской"};
@@ -3290,7 +3296,7 @@ function generateSchedule(data, prior, perfScope = null) {
     // последний резерв, если иначе нагрузка останется неразмещённой. Для
     // совместителей/ГПХ недоступность остаётся абсолютным запретом.
     const slotTeacher = teacherById[inst.teacherId];
-    if(inst.format!=="remote"&&teacherInPersonBlocked(slotTeacher,day,period))return false;
+    if(inst.format!=="remote"&&teacherInPersonBlocked(slotTeacher,day,period,weeksOf(inst)))return false;
     if(sequenceLoadMap.get(String(inst.loadId||""))?.sequenceId&&teachingSequenceConflict(sequenceLoadMap,inst,day,period,weeksOf(inst),assignment,sequenceInstanceMap,weeksOf))return false;
     if (!allowUnavailableTeacher && !inst.isVacancyTeacher && isTeacherUnavailableForWeeks(slotTeacher, day, period, inst.weeks) && !isStaffTeacher(slotTeacher)) return false;
     if (!dayFormatOk(inst, day)) return false;
@@ -5165,7 +5171,7 @@ function generateSchedule(data, prior, perfScope = null) {
     const a = finalAssignment[inst.instId];
     if (!a || lockedIds.has(inst.instId) || inst.isVacancyTeacher) continue;
     const finalTeacher = teacherById[inst.teacherId];
-    if ((inst.format!=="remote" && teacherInPersonBlocked(finalTeacher,a.day,a.period)) || (isTeacherUnavailableForWeeks(finalTeacher, a.day, a.period, inst.weeks) && !isStaffTeacher(finalTeacher))) {
+    if ((inst.format!=="remote" && teacherInPersonBlocked(finalTeacher,a.day,a.period,weeksOf(inst))) || (isTeacherUnavailableForWeeks(finalTeacher, a.day, a.period, inst.weeks) && !isStaffTeacher(finalTeacher))) {
       delete finalAssignment[inst.instId];
       finalUnplaced.add(inst.instId);
     }
@@ -5727,7 +5733,7 @@ function buildDiagnosticOccupancyIndex(instances, assignment) {
 
 function diagnosticFastCanPlace(data, assignment, index, inst, day, period, roomId) {
   const rooms = data.rooms || [], config = data.config || null;
-  if(inst.format!=="remote"&&teacherInPersonBlocked((data.teachers||[]).find(t=>t.id===inst.teacherId),day,period))return {ok:false,reason:"Только дистанционно"};
+  if(inst.format!=="remote"&&teacherInPersonBlocked((data.teachers||[]).find(t=>t.id===inst.teacherId),day,period,weekNumbersForInstance(config,inst)))return {ok:false,reason:"Только дистанционно"};
   if(teachingSequenceConflict(new Map((data.loads||[]).map(l=>[String(l.id),l])),inst,day,period,weekNumbersForInstance(config,inst),assignment,index.byInst,i=>weekNumbersForInstance(config,i)))return {ok:false,reason:"Нарушен порядок этапов"};
   const overlaps = (other) => !!other && weeksOverlap(other, inst, config);
   const sameParticipantGroup = (other) => streamGroups(inst).some((gid) => belongsToGroup(other, gid) && participantSubgroupsOverlap(other, inst, gid));

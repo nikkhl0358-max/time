@@ -2,7 +2,8 @@
 import { authRequest } from "./auth.js";
 import { WORKSPACE_KEY, WORKSPACE_SEMESTER, workspaceUrl, workspacePush, workspaceReplace, publicWorkspaceUrl, semesterStatus, createSecondSemester, goToSemester } from "./semesterWorkspace.js";
 import { EDITOR_SECTIONS, editorTabSections as baseEditorTabSections, editorMissingSections, setEditorDeferred, editorBootstrapGet, editorHydrate, editorExportDownload } from "./editorTransport.js";
-import { useState, useEffect, useRef, useMemo, useCallback, memo, useDeferredValue, Fragment, startTransition } from "react";
+import { useState, useEffect, useRef, useMemo, useCallback, memo, useDeferredValue, Fragment, startTransition, useLayoutEffect, useId } from "react";
+import { createPortal } from "react-dom";
 import Papa from "papaparse";
 import * as XLSX from "xlsx-js-style";
 import { planExactBulkWeekCopy } from "./bulkWeekSnapshot.mjs";
@@ -145,20 +146,26 @@ function isTeacherUnavailable(teacher, day, period, week = null) {
   const key = slotOf(day, period);
   if (!teacher?.availabilityByParity) return !!teacher?.unavailable?.includes(key);
   if (week != null) {
-    const list = displayWeek(week) % 2 === 0 ? (teacher.unavailableEven || []) : (teacher.unavailableOdd || []);
+    const list = displayWeek(week) % 2 === 0 ? (teacher.unavailableEven ?? teacher.unavailable ?? []) : (teacher.unavailableOdd ?? teacher.unavailable ?? []);
     return list.includes(key);
   }
   // Без конкретной недели считаем слот полностью закрытым только если он закрыт
   // и на нечётных, и на чётных неделях.
-  return (teacher.unavailableOdd || []).includes(key) && (teacher.unavailableEven || []).includes(key);
+  return (teacher.unavailableOdd ?? teacher.unavailable ?? []).includes(key) && (teacher.unavailableEven ?? teacher.unavailable ?? []).includes(key);
 }
 function isTeacherUnavailableForWeeks(teacher, day, period, weeks) {
   const list = Array.isArray(weeks) && weeks.length ? weeks : [null];
   return list.some((w) => isTeacherUnavailable(teacher, day, period, w));
 }
 // Ordered teaching blocks and format-specific availability.
-function teacherInPersonBlocked(teacher, day, period) {
-  return !!teacher && (!!teacher.remoteOnly || (teacher.inpersonUnavailable || []).includes(slotOf(day,period)));
+function teacherInPersonBlocked(teacher, day, period, weeks = null) {
+  if (!teacher) return false;
+  if (teacher.remoteOnly) return true;
+  const key = slotOf(day,period), base = teacher.inpersonUnavailable || [];
+  if (!teacher.availabilityByParity) return base.includes(key);
+  const odd = teacher.inpersonUnavailableOdd ?? base, even = teacher.inpersonUnavailableEven ?? base;
+  if (!Array.isArray(weeks) || !weeks.length) return odd.includes(key) || even.includes(key);
+  return weeks.some(w => (displayWeek(w) % 2 === 0 ? even : odd).includes(key));
 }
 function teachingSequenceConflict(loadById, inst, day, period, weeks, assignment, instanceById, weeksFor) {
   const row=loadById.get(String(inst.loadId||""));
@@ -1822,7 +1829,7 @@ function canPlace(assignment, instances, rooms, instId, day, period, roomId, ext
   if (!inst) return { ok: false, reason: "Занятие не найдено" };
   if(dataContext){
     const teacher=(dataContext.teachers||[]).find(t=>t.id===inst.teacherId);
-    if(inst.format!=="remote"&&teacherInPersonBlocked(teacher,day,period))return {ok:false,reason:"Преподаватель может вести эту пару только дистанционно"};
+    if(inst.format!=="remote"&&teacherInPersonBlocked(teacher,day,period,weekNumbersForInstance(dataContext.config,inst)))return {ok:false,reason:"Преподаватель может вести эту пару только дистанционно"};
     const row=(dataContext.loads||[]).find(l=>l.id===inst.loadId);
     if(row?.sequenceId && teachingSequenceConflict(loadByIdIndex(dataContext),inst,day,period,weekNumbersForInstance(dataContext.config,inst),assignment,instanceById,i=>weekNumbersForInstance(dataContext.config,i)))return {ok:false,reason:"Нарушен порядок преподавателей в последовательной нагрузке"};
     if(inst.format!=="remote"&&(dataContext.subjects||[]).find(x=>x.id===inst.subjectId)?.requiresChalkboard&&[roomId,extraRoomId].filter(Boolean).some(id=>!rooms.find(r=>r.id===id)?.hasChalkboard))return {ok:false,reason:"Нужна аудитория с меловой доской"};
@@ -3320,7 +3327,7 @@ function generateSchedule(data, prior, perfScope = null) {
     // последний резерв, если иначе нагрузка останется неразмещённой. Для
     // совместителей/ГПХ недоступность остаётся абсолютным запретом.
     const slotTeacher = teacherById[inst.teacherId];
-    if(inst.format!=="remote"&&teacherInPersonBlocked(slotTeacher,day,period))return false;
+    if(inst.format!=="remote"&&teacherInPersonBlocked(slotTeacher,day,period,weeksOf(inst)))return false;
     if(sequenceLoadMap.get(String(inst.loadId||""))?.sequenceId&&teachingSequenceConflict(sequenceLoadMap,inst,day,period,weeksOf(inst),assignment,sequenceInstanceMap,weeksOf))return false;
     if (!allowUnavailableTeacher && !inst.isVacancyTeacher && isTeacherUnavailableForWeeks(slotTeacher, day, period, inst.weeks) && !isStaffTeacher(slotTeacher)) return false;
     if (!dayFormatOk(inst, day)) return false;
@@ -5195,7 +5202,7 @@ function generateSchedule(data, prior, perfScope = null) {
     const a = finalAssignment[inst.instId];
     if (!a || lockedIds.has(inst.instId) || inst.isVacancyTeacher) continue;
     const finalTeacher = teacherById[inst.teacherId];
-    if ((inst.format!=="remote" && teacherInPersonBlocked(finalTeacher,a.day,a.period)) || (isTeacherUnavailableForWeeks(finalTeacher, a.day, a.period, inst.weeks) && !isStaffTeacher(finalTeacher))) {
+    if ((inst.format!=="remote" && teacherInPersonBlocked(finalTeacher,a.day,a.period,weeksOf(inst))) || (isTeacherUnavailableForWeeks(finalTeacher, a.day, a.period, inst.weeks) && !isStaffTeacher(finalTeacher))) {
       delete finalAssignment[inst.instId];
       finalUnplaced.add(inst.instId);
     }
@@ -6583,85 +6590,84 @@ function buildAtomicScheduleDiff(beforeSchedule, afterSchedule, extra = {}) {
 
 /* ============================== generic table ============================== */
 
+function useAnchoredPanel(open, anchorRef, panelRef, onClose, minWidth=300, maxPanelHeight=360) {
+  const [style,setStyle]=useState({visibility:"hidden"});
+  const closeRef=useRef(onClose);
+  closeRef.current=onClose;
+  useLayoutEffect(()=>{
+    if(!open)return;
+    const position=()=>{
+      const el=anchorRef.current;
+      if(!el)return;
+      const r=el.getBoundingClientRect(), vw=document.documentElement.clientWidth, vh=window.innerHeight;
+      const width=Math.min(Math.max(r.width,minWidth),vw-24);
+      const left=Math.max(12,Math.min(r.left,vw-width-12));
+      const below=vh-r.bottom-12, above=r.top-12;
+      const up=below<Math.min(maxPanelHeight,220)&&above>below;
+      const available=up?above:below;
+      if(available<190){const height=Math.min(maxPanelHeight,vh-32);setStyle({position:"fixed",left,width,maxHeight:height,top:Math.max(16,(vh-height)/2),bottom:"auto",visibility:"visible"});return;}
+      const maxHeight=Math.max(80,Math.min(maxPanelHeight,available)-6);
+      setStyle({position:"fixed",left,width,maxHeight,top:up?"auto":r.bottom+6,bottom:up?vh-r.top+6:"auto",visibility:"visible"});
+    };
+    position();
+    const outside=e=>{if(!anchorRef.current?.contains(e.target)&&!panelRef.current?.contains(e.target))closeRef.current();};
+    const scroll=e=>{if(!(e.target instanceof Node)||!panelRef.current?.contains(e.target))closeRef.current();};
+    const key=e=>{if(e.key==="Escape"){e.preventDefault();e.stopPropagation();closeRef.current();anchorRef.current?.querySelector("button,input")?.focus({preventScroll:true});}};
+    window.addEventListener("resize",position);
+    document.addEventListener("pointerdown",outside,true);
+    window.addEventListener("scroll",scroll,true);
+    document.addEventListener("keydown",key,true);
+    return ()=>{window.removeEventListener("resize",position);document.removeEventListener("pointerdown",outside,true);window.removeEventListener("scroll",scroll,true);document.removeEventListener("keydown",key,true);};
+  },[open,anchorRef,panelRef,minWidth,maxPanelHeight]);
+  return style;
+}
 function SearchableSelect({ value, onChange, options, placeholder }) {
-  const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState("");
-  const current = options.find((o) => o.value === value);
-  const filtered = query
-    ? options.filter((o) => o.label.toLowerCase().includes(query.toLowerCase()))
-    : options;
-  return (
-    <div className="ss-wrap">
-      <input
-        className={"ss-input" + (current?.disabled ? " ss-input-warning" : "")}
-        value={open ? query : (current?.label || "")}
-        placeholder={placeholder || "Найти…"}
-        onFocus={() => { setOpen(true); setQuery(""); }}
-        onChange={(e) => { setQuery(e.target.value); setOpen(true); }}
-        onBlur={() => setTimeout(() => setOpen(false), 150)}
-      />
-      {open && (
-        <div className="ss-dropdown">
-          {filtered.length === 0 && <div className="ss-empty">Ничего не найдено</div>}
-          {filtered.slice(0, 200).map((o) => (
-            <div key={o.value}
-              className={"ss-item" + (o.value === value ? " on" : "") + (o.disabled ? " disabled" : "") + (o.status === "busy" ? " busy" : "")}
-              title={o.reason || ""}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                if (o.disabled) return;
-                onChange(o.value); setOpen(false); setQuery("");
-              }}>
-              <span>{o.label}</span>{o.disabled && <span className="ss-status">занята</span>}
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
+  const [open,setOpen]=useState(false),[query,setQuery]=useState(""),[highlight,setHighlight]=useState(0);
+  const anchorRef=useRef(null),panelRef=useRef(null);
+  const close=()=>{setOpen(false);setQuery("");};
+  const style=useAnchoredPanel(open,anchorRef,panelRef,close,250,310);
+  const current=options.find(o=>o.value===value);
+  const filtered=(query?options.filter(o=>String(o.label||"").toLowerCase().includes(query.toLowerCase())):options).slice(0,200);
+  const choose=o=>{if(!o||o.disabled)return;onChange(o.value);close();};
+  const keyDown=e=>{
+    if(e.key==="ArrowDown"||e.key==="ArrowUp"){
+      e.preventDefault();if(!open){setOpen(true);setHighlight(0);return;}
+      const next=Math.max(0,Math.min(filtered.length-1,highlight+(e.key==="ArrowDown"?1:-1)));setHighlight(next);
+      panelRef.current?.children[next]?.scrollIntoView({block:"nearest"});
+    }else if(e.key==="Enter"&&open){e.preventDefault();choose(filtered[highlight]);}
+    else if(e.key==="Tab")close();
+  };
+  return <div className="ss-wrap" ref={anchorRef}>
+    <input className={"ss-input"+(current?.disabled?" ss-input-warning":"")} value={open?query:(current?.label||"")} placeholder={placeholder||"Найти…"} role="combobox" aria-label={placeholder||"Выбор значения"} aria-expanded={open} autoComplete="off" onFocus={()=>{setOpen(true);setQuery("");setHighlight(0);}} onClick={()=>{if(!open){setOpen(true);setHighlight(0);}}} onChange={e=>{setQuery(e.target.value);setHighlight(0);setOpen(true);}} onKeyDown={keyDown} onBlur={()=>{close();}}/>
+    {open&&createPortal(<div className="ss-dropdown anchored-panel" role="listbox" ref={panelRef} style={style}>
+      {!filtered.length&&<div className="ss-empty">Ничего не найдено</div>}
+      {filtered.map((o,i)=><div key={o.value} role="option" aria-selected={o.value===value} aria-disabled={!!o.disabled} className={"ss-item"+(o.value===value?" on":"")+(i===highlight?" highlighted":"")+(o.disabled?" disabled":"")+(o.status==="busy"?" busy":"")} title={o.reason||""} onMouseDown={e=>e.preventDefault()} onClick={()=>choose(o)}><span>{o.label}</span>{o.disabled&&<span className="ss-status">занята</span>}</div>)}
+    </div>,document.body)}
+  </div>;
 }
 
-
 function MultiFilterSelect({ label, options, values, onChange, searchable = true, compact = false, emptyLabel = "" }) {
-  const [query, setQuery] = useState("");
-  const selected = new Set(values || []);
-  const normalized = String(query || "").trim().toLowerCase();
-  const visible = normalized
-    ? options.filter((o) => String(o.label || "").toLowerCase().includes(normalized))
-    : options;
-  const toggle = (value) => {
-    if (selected.has(value)) onChange((values || []).filter((x) => x !== value));
-    else onChange([...(values || []), value]);
-  };
-  const selectedLabels = options.filter((o) => selected.has(o.value)).map((o) => o.label);
-  const shortText = selectedLabels.length === 0
-    ? (emptyLabel || `Все ${label.toLowerCase()}`)
-    : selectedLabels.length === 1
-      ? selectedLabels[0]
-      : `${selectedLabels.length} выбрано`;
-  return (
-    <details className={`mf-select${compact ? " compact" : ""}`}>
-      <summary className={selected.size ? "active" : ""}>
-        <span className="mf-label">{label}</span>
-        <span className="mf-value" title={selectedLabels.join(", ")}>{shortText}</span>
-        {selected.size > 0 && <span className="mf-count">{selected.size}</span>}
-      </summary>
-      <div className="mf-popover">
-        {searchable && <input className="mf-search" placeholder={`Найти: ${label.toLowerCase()}…`} value={query} onChange={(e)=>setQuery(e.target.value)} autoFocus />}
-        <div className="mf-actions">
-          <button type="button" className="btn ghost sm" onClick={(e)=>{e.preventDefault();onChange([...new Set([...(values||[]), ...visible.map((o)=>o.value)])]);}}>Выбрать показанные</button>
-          <button type="button" className="btn ghost sm" onClick={(e)=>{e.preventDefault();onChange([]);setQuery("");}}>Очистить</button>
-        </div>
-        <div className="mf-options">
-          {visible.map((o)=><label key={String(o.value)} className={selected.has(o.value) ? "selected" : ""}>
-            <input type="checkbox" checked={selected.has(o.value)} onChange={()=>toggle(o.value)} />
-            <span>{o.label}</span>
-          </label>)}
-          {visible.length === 0 && <div className="ss-empty">Ничего не найдено</div>}
-        </div>
-      </div>
-    </details>
-  );
+  const [query,setQuery]=useState(""),[open,setOpen]=useState(false);
+  const anchorRef=useRef(null),panelRef=useRef(null);
+  const style=useAnchoredPanel(open,anchorRef,panelRef,()=>setOpen(false),310,390);
+  const selected=new Set(values||[]);
+  const normalized=String(query||"").trim().toLowerCase();
+  const visible=normalized?options.filter(o=>String(o.label||"").toLowerCase().includes(normalized)):options;
+  const toggle=value=>{if(selected.has(value))onChange((values||[]).filter(x=>x!==value));else onChange([...(values||[]),value]);};
+  const selectedLabels=options.filter(o=>selected.has(o.value)).map(o=>o.label);
+  const shortText=!selectedLabels.length?(emptyLabel||"Все"):selectedLabels.length===1?selectedLabels[0]:selectedLabels.length+" выбрано";
+  return <div ref={anchorRef} className={"mf-select"+(compact?" compact":"")}>
+    <button type="button" className={"mf-trigger"+(selected.size?" active":"")} aria-expanded={open} title={selectedLabels.join(", ")||label} onClick={()=>{setQuery("");setOpen(v=>!v);}}>
+      <span className="mf-label">{label}</span><span className="mf-value">{shortText}</span><span className="mf-chevron" aria-hidden="true"/>
+    </button>
+    {open&&createPortal(<div className="mf-popover anchored-panel" ref={panelRef} style={style} role="group" aria-label={label}>
+      <div className="mf-panel-head"><strong>{label}</strong><button type="button" className="icon-btn" title="Закрыть список" aria-label="Закрыть список" onClick={()=>setOpen(false)}><X size={16}/></button></div>
+      {searchable&&<input className="mf-search" placeholder="Поиск…" value={query} onChange={e=>setQuery(e.target.value)} aria-label={"Поиск: "+label}/>}
+      <div className="mf-actions"><button type="button" className="btn ghost sm" onClick={()=>onChange([...new Set([...(values||[]),...visible.map(o=>o.value)])])}>Выбрать найденные</button><button type="button" className="btn ghost sm" onClick={()=>{onChange([]);setQuery("");}}>Очистить</button></div>
+      <div className="mf-options">{visible.map(o=><label key={String(o.value)} className={selected.has(o.value)?"selected":""}><input type="checkbox" checked={selected.has(o.value)} onChange={()=>toggle(o.value)}/><span>{o.label}</span></label>)}{!visible.length&&<div className="ss-empty">Ничего не найдено</div>}</div>
+      <div className="mf-panel-footer"><span>Выбрано: <b>{selectedLabels.length}</b> из {options.length}</span><button type="button" className="btn primary sm" onClick={()=>setOpen(false)}>Готово</button></div>
+    </div>,document.body)}
+  </div>;
 }
 
 function SimpleTable({ items, setItems, columns, addLabel, emptyLabel }) {
@@ -6717,30 +6723,36 @@ function SimpleTable({ items, setItems, columns, addLabel, emptyLabel }) {
   );
 }
 
+function teacherSlotLists(teacher, parity) {
+  const suffix = parity === "odd" ? "Odd" : parity === "even" ? "Even" : "";
+  return { blocked: teacher["unavailable"+suffix] ?? teacher.unavailable ?? [], remote: teacher["inpersonUnavailable"+suffix] ?? teacher.inpersonUnavailable ?? [] };
+}
+function teacherSlotState(teacher,key,parity) {
+  const {blocked,remote}=teacherSlotLists(teacher,parity);
+  return blocked.includes(key) ? "blocked" : teacher.remoteOnly || remote.includes(key) ? "remote" : "free";
+}
+function cycleTeacherSlot(teacher,day,period,parity) {
+  const key=slotOf(day,period), suffix=parity==="odd"?"Odd":parity==="even"?"Even":"";
+  const {blocked,remote}=teacherSlotLists(teacher,parity), current=teacherSlotState(teacher,key,parity);
+  if(teacher.remoteOnly) return {...teacher,["unavailable"+suffix]:current==="blocked"?blocked.filter(x=>x!==key):[...blocked,key]};
+  const next=current==="free"?"remote":current==="remote"?"blocked":"free";
+  return {...teacher,["unavailable"+suffix]:[...blocked.filter(x=>x!==key),...(next==="blocked"?[key]:[])],["inpersonUnavailable"+suffix]:[...remote.filter(x=>x!==key),...(next==="remote"?[key]:[])]};
+}
 function AvailabilityGrid({ teacher, config, onToggle, parity = "all" }) {
   const activeDayIndices = config.activeDays.map((on, i) => (on ? i : null)).filter((v) => v !== null);
-  const unavailable = parity === "odd" ? (teacher?.unavailableOdd || []) : parity === "even" ? (teacher?.unavailableEven || []) : (teacher?.unavailable || []);
-  return (
-    <div>
-      <p className="avail-hint">Отметьте пары, в которые преподавателя <strong>нельзя</strong> ставить. Для автоматической расстановки это ограничение учитывается для выбранного типа недели.</p>
-      <div className="avail-grid" style={{ gridTemplateColumns: `84px repeat(${config.periodsPerDay}, 1fr)` }}>
-        <div className="avail-cell avail-corner" />
-        {Array.from({ length: config.periodsPerDay }).map((_, p) => (
-          <div key={p} className="avail-cell avail-headcell"><div>{p + 1}</div><div className="avail-time">{config.periodTimes[p]}</div></div>
-        ))}
-        {activeDayIndices.map((day) => (
-          <Fragment key={`row-${day}`}>
-            <div className="avail-cell avail-daylabel">{DAY_LABELS_FULL[day]}</div>
-            {Array.from({ length: config.periodsPerDay }).map((_, p) => {
-              const key = slotOf(day, p);
-              const on = unavailable.includes(key);
-              return <button key={key} className={"avail-box" + (on ? " on" : "")} onClick={() => onToggle(day, p, parity)} title={on ? "Недоступно" : "Доступно"}>{on ? "×" : ""}</button>;
-            })}
-          </Fragment>
-        ))}
-      </div>
-    </div>
-  );
+  const names={free:"Очно / ДО",remote:"Только ДО",blocked:"Недоступен"};
+  return <div>
+    <div className="availability-legend">{Object.entries(names).map(([state,label])=><span className={"availability-state "+state} key={state}>{label}</span>)}</div>
+    <p className="avail-hint">{teacher.remoteOnly?"Нажимайте на ячейку, чтобы менять режим: только ДО ↔ недоступен.":"Нажимайте на ячейку, чтобы менять режим: очно / ДО → только ДО → недоступен."} Для штатных преподавателей недоступность остаётся мягким ограничением при авторасстановке.</p>
+    <div className="availability-grid-scroll"><div className="avail-grid wide-availability-grid" style={{gridTemplateColumns:`120px repeat(${config.periodsPerDay}, minmax(100px,1fr))`}}>
+      <div className="avail-cell avail-corner">День / пара</div>
+      {Array.from({length:config.periodsPerDay},(_,p)=><div key={p} className="avail-cell avail-headcell"><div>{p+1}</div><div className="avail-time">{config.periodTimes[p]}</div></div>)}
+      {activeDayIndices.map(day=><Fragment key={day}><div className="avail-cell avail-daylabel">{DAY_LABELS_FULL[day]}</div>{Array.from({length:config.periodsPerDay},(_,p)=>{
+        const state=teacherSlotState(teacher,slotOf(day,p),parity);
+        return <button type="button" key={p} className={"availability-state availability-slot "+state} onClick={()=>onToggle(day,p,parity)} aria-label={DAY_LABELS_FULL[day]+", пара "+(p+1)+": "+names[state]}>{names[state]}</button>;
+      })}</Fragment>)}
+    </div></div>
+  </div>;
 }
 
 function TeachersTable({ teachers, setTeachers, depOptions, employmentTypes, setEmploymentTypes, config, departments, setDepartments, rooms }) {
@@ -6757,26 +6769,20 @@ function TeachersTable({ teachers, setTeachers, depOptions, employmentTypes, set
   const remove = (id) => setTeachers(teachers.filter((t) => t.id !== id));
   const addRow = () => setTeachers([...teachers, { id: uid(), name: "", departmentId: "", unavailable: [], availabilityByParity: false, unavailableOdd: [], unavailableEven: [], dedicatedRoomId: "", preferredRoomIds: [], isVacancy: false, employmentType: employmentTypes[0]?.id || "", profile: "" }]);
   const toggleSlot = (id, day, period, parity = "all") => {
-    setTeachers(teachers.map((t) => {
-      if (t.id !== id) return t;
-      const key = slotOf(day, period);
-      const field = parity === "odd" ? "unavailableOdd" : parity === "even" ? "unavailableEven" : "unavailable";
-      const cur = t[field] || [];
-      const next = cur.includes(key) ? cur.filter((k) => k !== key) : [...cur, key];
-      return { ...t, [field]: next };
-    }));
+    setTeachers(teachers.map(t=>t.id===id?cycleTeacherSlot(t,day,period,parity):t));
   };
   const setParityAvailability = (id, enabled) => {
-    setTeachers(teachers.map((t) => {
-      if (t.id !== id) return t;
-      if (enabled) {
-        const base = [...(t.unavailable || [])];
-        return { ...t, availabilityByParity: true, unavailableOdd: t.unavailableOdd?.length ? t.unavailableOdd : base, unavailableEven: t.unavailableEven?.length ? t.unavailableEven : base };
-      }
-      const keep = availabilityParityTab === "even" ? [...(t.unavailableEven || [])] : [...(t.unavailableOdd || [])];
-      return { ...t, availabilityByParity: false, unavailable: keep };
+    const teacher=teachers.find(t=>t.id===id);
+    if(!teacher)return;
+    const odd=teacherSlotLists(teacher,"odd"), even=teacherSlotLists(teacher,"even");
+    const same=(a,b)=>a.length===b.length&&a.every(x=>b.includes(x));
+    if(!enabled&&(!same(odd.blocked,even.blocked)||!same(odd.remote,even.remote))&&!window.confirm("Объединить недели? Будут сохранены ограничения текущей вкладки."))return;
+    setTeachers(teachers.map(t=>{
+      if(t.id!==id)return t;
+      if(enabled){const {blocked,remote}=teacherSlotLists(t,"all");return {...t,availabilityByParity:true,unavailableOdd:[...blocked],unavailableEven:[...blocked],inpersonUnavailableOdd:[...remote],inpersonUnavailableEven:[...remote]};}
+      const {blocked,remote}=teacherSlotLists(t,availabilityParityTab);return {...t,availabilityByParity:false,unavailable:[...blocked],inpersonUnavailable:[...remote]};
     }));
-    if (enabled) setAvailabilityParityTab("odd");
+    if(enabled)setAvailabilityParityTab("odd");
   };
 
   const roomOptions = [{ value: "", label: "— нет, ставить по типу аудитории —" }, ...rooms.map((r) => ({ value: r.id, label: r.name }))];
@@ -6794,8 +6800,12 @@ function TeachersTable({ teachers, setTeachers, depOptions, employmentTypes, set
         const vacancyRaw = pickField(row, ["вакансия", "vacancy"]);
         const dedicatedRoomName = pickField(row, ["закреплённая аудитория", "закрепленная аудитория", "аудитория", "room"]);
         const preferredRoomsRaw = pickField(row, ["предпочитаемые аудитории", "предпочтительные аудитории", "предпочитаемые кабинеты", "preferred rooms"]);
-        const unavailableRaw = pickField(row, ["недоступность", "ограничения", "unavailable"]);
-        const remoteOnly=boolFromCell(pickField(row,["только до","только дистанционно"]));
+        const unavailableRaw = pickField(Object.fromEntries(Object.entries(row).filter(([k])=>!k.includes(":"))), ["недоступность", "ограничения", "unavailable"]);
+        const exact=(name)=>Object.entries(row).find(([key])=>key.trim().toLowerCase()===name)?.[1];
+        const parseSlots=v=>String(v||"").split(/[;,]+/).map(x=>x.trim()).filter(Boolean);
+        const availabilityByParity=boolFromCell(exact("разные недели"));
+        const parityFields=availabilityByParity?{availabilityByParity,unavailableOdd:parseSlots(exact("нечёт: недоступность")),unavailableEven:parseSlots(exact("чёт: недоступность")),inpersonUnavailableOdd:parseSlots(exact("нечёт: только до")),inpersonUnavailableEven:parseSlots(exact("чёт: только до"))}:{};
+        const remoteOnly=boolFromCell(pickField(Object.fromEntries(Object.entries(row).filter(([k])=>!k.includes(":"))),["только до","только дистанционно"]));
         const inpersonUnavailable=String(pickField(row,["очно недоступен","нельзя очно"])||"").split(/[;,]+/).map(x=>x.trim()).filter(Boolean);
         let departmentId = "";
         if (depName) {
@@ -6812,7 +6822,7 @@ function TeachersTable({ teachers, setTeachers, depOptions, employmentTypes, set
         const unavailable = String(unavailableRaw || "").split(/[;,]+/).map((x) => x.trim()).filter(Boolean);
         const preferredRoomIds = String(preferredRoomsRaw || "").split(/[;,]+/).map((x) => x.trim()).filter(Boolean).map((name) => rooms.find((r) => r.name.trim().toLowerCase() === name.toLowerCase())?.id).filter(Boolean);
         const isVacancy = /^(да|yes|true|1)$/i.test(String(vacancyRaw || "").trim());
-        return { id: uid(), name: name || "", departmentId, unavailable, remoteOnly, inpersonUnavailable, dedicatedRoomId: dedicatedRoom?.id || "", preferredRoomIds, isVacancy, profile, employmentType: employment?.id || employmentTypes[0]?.id || "" };
+        return { id: uid(), name: name || "", departmentId, unavailable, remoteOnly, inpersonUnavailable, ...parityFields, dedicatedRoomId: dedicatedRoom?.id || "", preferredRoomIds, isVacancy, profile, employmentType: employment?.id || employmentTypes[0]?.id || "" };
       }).filter((t) => t.name);
       if (depList.length !== departments.length) setDepartments(depList);
       setEmploymentTypes(employmentTypes);
@@ -6826,7 +6836,7 @@ function TeachersTable({ teachers, setTeachers, depOptions, employmentTypes, set
   const exportTeachers = () => downloadRowsXlsx(
     "prepodavateli.xlsx",
     "Преподаватели",
-    ["ФИО", "ЦК", "Профилизация", "Тип занятости", "Вакансия", "Закреплённая аудитория", "Предпочитаемые аудитории", "Недоступность", "Только ДО", "Очно недоступен"],
+    ["ФИО", "ЦК", "Профилизация", "Тип занятости", "Вакансия", "Закреплённая аудитория", "Предпочитаемые аудитории", "Недоступность", "Только ДО", "Очно недоступен", "Разные недели", "Нечёт: недоступность", "Чёт: недоступность", "Нечёт: только ДО", "Чёт: только ДО"],
     teachers.map((t) => [
       t.name || "",
       departments.find((d) => d.id === t.departmentId)?.name || "",
@@ -6838,6 +6848,11 @@ function TeachersTable({ teachers, setTeachers, depOptions, employmentTypes, set
       (t.unavailable || []).join("; "),
       t.remoteOnly?"да":"",
       (t.inpersonUnavailable||[]).join("; "),
+      t.availabilityByParity?"да":"нет",
+      teacherSlotLists(t,"odd").blocked.join("; "),
+      teacherSlotLists(t,"even").blocked.join("; "),
+      teacherSlotLists(t,"odd").remote.join("; "),
+      teacherSlotLists(t,"even").remote.join("; "),
     ])
   );
 
@@ -6887,6 +6902,7 @@ function TeachersTable({ teachers, setTeachers, depOptions, employmentTypes, set
         alignment: { horizontal: "center", vertical: "center" },
         border: thinBorder,
       },
+      remote: { font:{name:"Calibri",sz:11,bold:true,color:{rgb:"1E4F9E"}},fill:{fgColor:{rgb:"EAF2FF"}},alignment:{horizontal:"center",vertical:"center"},border:thinBorder },
       blocked: {
         font: { name: "Arial", sz: 18, bold: false, color: { rgb: "D44734" } },
         fill: { fgColor: { rgb: "FCE1E1" } },
@@ -6926,14 +6942,14 @@ function TeachersTable({ teachers, setTeachers, depOptions, employmentTypes, set
 
         activeDayIndices.forEach((day) => {
           const row = [DAY_LABELS_FULL[day] || DAY_LABELS[day] || `День ${day + 1}`];
-          for (let p = 0; p < periods; p++) row.push(unavailable.includes(slotOf(day, p)) ? "×" : "");
+          for (let p = 0; p < periods; p++) row.push(({blocked:"×",remote:"ДО",free:""})[teacherSlotState(t,slotOf(day,p),t.availabilityByParity?parity:"all")]);
           aoa.push(row); rowKinds.push("day"); r += 1;
         });
 
         aoa.push([]); rowKinds.push("gap"); r += 1;
         aoa.push([]); rowKinds.push("gap"); r += 1;
         const legendFreeRow = r;
-        aoa.push(["", "", "преподаватель свободен"]); rowKinds.push("legendFree"); r += 1;
+        aoa.push(["", "", "преподаватель свободен; ДО — только дистанционно"]); rowKinds.push("legendFree"); r += 1;
         const legendBusyRow = r;
         aoa.push(["", "×", "преподаватель занят"]); rowKinds.push("legendBusy"); r += 1;
         aoa.push([]); rowKinds.push("separator"); r += 1;
@@ -6976,7 +6992,7 @@ function TeachersTable({ teachers, setTeachers, depOptions, employmentTypes, set
         activeDayIndices.forEach((day) => {
           setStyle(cursor, 0, styles.day);
           for (let p = 0; p < periods; p++) {
-            setStyle(cursor, p + 1, unavailable.includes(slotOf(day, p)) ? styles.blocked : styles.free);
+            setStyle(cursor, p + 1, styles[teacherSlotState(t,slotOf(day,p),t.availabilityByParity?parity:"all")]);
           }
           cursor += 1;
         });
@@ -7072,7 +7088,7 @@ function TeachersTable({ teachers, setTeachers, depOptions, employmentTypes, set
               </td>
               <td>
                 <button className="btn ghost sm" onClick={() => { setEditing(t.id); setAvailabilityParityTab("odd"); }}>
-                  {t.availabilityByParity ? `Разные недели (${new Set([...(t.unavailableOdd||[]), ...(t.unavailableEven||[])]).size})` : ((t.unavailable || []).length > 0 ? `Ограничения (${t.unavailable.length})` : "Указать ограничения")}
+                  {t.remoteOnly?"Только ДО":t.availabilityByParity?"Разные недели":new Set([...(t.unavailable||[]),...(t.inpersonUnavailable||[])]).size? `Ограничения (${new Set([...(t.unavailable||[]),...(t.inpersonUnavailable||[])]).size})`:"Указать ограничения"}
                 </button>
               </td>
               <td className="col-actions">
@@ -7104,9 +7120,8 @@ function TeachersTable({ teachers, setTeachers, depOptions, employmentTypes, set
       })()}
 
       {editingTeacher && (
-        <Modal title={`Ограничения по времени — ${editingTeacher.name || "без имени"}`} onClose={() => setEditing(null)}>
+        <Modal title={`Ограничения по времени — ${editingTeacher.name || "без имени"}`} onClose={() => setEditing(null)} modalClass="teacher-availability-modal" footer={<div className="modal-footer-buttons"><button className="btn primary" onClick={()=>setEditing(null)}>Готово</button></div>}>
           <label className="availability-parity-toggle"><input type="checkbox" checked={!!editingTeacher.remoteOnly} onChange={e=>update(editingTeacher.id,"remoteOnly",e.target.checked)}/><span><b>Только дистанционно</b><small>Очные занятия запрещены на всех неделях.</small></span></label>
-          {!editingTeacher.remoteOnly && <details style={{marginBottom:14}}><summary>Отдельные пары: можно ДО, нельзя очно</summary><AvailabilityGrid teacher={{unavailable:editingTeacher.inpersonUnavailable||[]}} config={config} parity="all" onToggle={(day,period)=>{const key=slotOf(day,period), old=editingTeacher.inpersonUnavailable||[];update(editingTeacher.id,"inpersonUnavailable",old.includes(key)?old.filter(x=>x!==key):[...old,key]);}}/></details>}
 
           <label className="availability-parity-toggle">
             <input type="checkbox" checked={!!editingTeacher.availabilityByParity} onChange={(e) => setParityAvailability(editingTeacher.id, e.target.checked)} />
@@ -7123,6 +7138,7 @@ function TeachersTable({ teachers, setTeachers, depOptions, employmentTypes, set
               <AvailabilityGrid teacher={editingTeacher} config={config} parity={availabilityParityTab} onToggle={(day, period, parity) => toggleSlot(editingTeacher.id, day, period, parity)} />
             </>
           )}
+
         </Modal>
       )}
     </div>
@@ -8044,6 +8060,61 @@ function buildFastLoadBatch(data, groupIds, rows, sequence, start) {
   }
   return {ok:true,loads:added,streams:new Set(added.map(l=>l.streamId).filter(Boolean)).size,remoteLinks:buckets(remoteEntries,e=>JSON.stringify([e.l.subjectId,e.l.teacherId,e.l.typeId,e.l.format])).length,coLinks:new Set(added.map(l=>l.coScheduleId).filter(Boolean)).size};
 }
+function SequenceLoadEditor({data,set,onClose}){
+  const maxWeeks=totalSemesterWeeks(data.config);
+  const [gids,setGids]=useState([]),[common,setCommon]=useState(()=>fastLoadDefaults(data));
+  const [total,setTotal]=useState(36),[start,setStart]=useState(1);
+  const makeRow=()=>({id:uid(),teacherId:"",hours:6,format:"inperson"});
+  const [rows,setRows]=useState(()=>Array.from({length:6},makeRow));
+  const [preview,setPreview]=useState(null),[msg,setMsg]=useState("");
+  const opts=arr=>[...arr].sort((a,b)=>String(a.name).localeCompare(String(b.name),"ru",{numeric:true})).map(x=>({value:x.id,label:x.name}));
+  const teacherOptions=opts(data.teachers), groupOptions=opts(data.groups), subjectOptions=opts(data.subjects);
+  const allocated=rows.reduce((n,r)=>n+(Number(r.hours)||0),0), remaining=Number(total)-allocated;
+  const signature=JSON.stringify([gids,common,total,start,rows]);
+  const clear=()=>{setPreview(null);setMsg("");};
+  const patchCommon=(k,v)=>{clear();setCommon(old=>({...old,[k]:v}));};
+  const patchRow=(i,k,v)=>{clear();setRows(old=>old.map((r,j)=>i===j?{...r,[k]:v}:r));};
+  const move=(i,d)=>{clear();setRows(old=>{const out=[...old];if(i+d>=0&&i+d<out.length)[out[i],out[i+d]]=[out[i+d],out[i]];return out;});};
+  const equalize=()=>{clear();const n=Number(total);if(!Number.isInteger(n)||n<rows.length){setMsg("Укажите общий объём не меньше числа преподавателей.");return;}setRows(old=>old.map((r,i)=>({...r,hours:Math.floor(n/old.length)+(i<n%old.length?1:0)})));};
+  const planTotals=gids.map(id=>{const g=data.groups.find(x=>x.id===id);return (data.curriculumPlan||[]).filter(p=>p.specialtyId===g?.specialtyId&&(p.educationBase||"9")===(g?.educationBase||"9")&&Number(p.semesterNumber||1)===Number(g?.curriculumSemester||1)&&p.subjectId===common.subjectId&&p.lessonTypeId===common.typeId).reduce((n,p)=>n+(Number(p.totalHours)||0),0);});
+  const planTotal=planTotals.length&&planTotals[0]>0&&planTotals.every(n=>n===planTotals[0])?planTotals[0]:0;
+  const check=()=>{
+    if(!Number.isInteger(Number(total))||Number(total)<=0||remaining!==0)return {ok:false,message:"Сумма часов преподавателей должна точно совпадать с общим объёмом дисциплины."};
+    return buildFastLoadBatch(data,gids,rows.map(({teacherId,hours,format})=>({...common,teacherId,hours,format})),true,Number(start));
+  };
+  const makePreview=()=>{const result=check();if(!result.ok){setPreview(null);setMsg(result.message);return;}setMsg("");setPreview({signature,loads:result.loads});};
+  const save=()=>{if(preview?.signature!==signature){setMsg("Сначала проверьте график.");return;}const result=check();if(!result.ok){setMsg(result.message);return;}set("loads")(old=>[...old,...result.loads]);onClose();};
+  let cumulative=0;
+  return <Modal title="Назначить нескольких преподавателей на одну дисциплину" onClose={onClose} modalClass="fast-load-modal sequence-load-modal" footer={<><div className="modal-footer-summary">{allocated} из {Number(total)||0} ак. ч. · {rows.length} преподавателей</div><div className="modal-footer-buttons"><button className="btn ghost" onClick={onClose}>Отмена</button><button className="btn ghost" onClick={makePreview}>Проверить и показать график</button><button className="btn primary" disabled={preview?.signature!==signature} onClick={save}>Назначить всех преподавателей</button></div></>}>
+    <p className="avail-hint">Укажите дисциплину один раз. Все преподаватели назначаются сразу, каждый ведёт свой объём часов в заданном порядке. Это новое назначение, а не передача уже существующей нагрузки.</p>
+    <div className="fast-load-common"><div className="fast-load-field-grid">
+      <div className="fast-load-field"><span>Группы (одинаковое распределение для каждой)</span><MultiFilterSelect emptyLabel="Не выбраны" label="Выбрать группы" options={groupOptions} values={gids} onChange={v=>{clear();setGids(v);}}/></div>
+      <label>Дисциплина<SearchableSelect value={common.subjectId} options={subjectOptions} placeholder="Выберите дисциплину" onChange={v=>patchCommon("subjectId",v)}/></label>
+      <label>Вид занятия<select value={common.typeId} onChange={e=>patchCommon("typeId",e.target.value)}>{data.lessonTypes.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label>
+      <label>Всего академических часов<input type="number" min={1} step={1} value={total} onChange={e=>{clear();setTotal(e.target.value);}}/>{!!planTotal&&<button className="btn ghost sm" onClick={()=>{clear();setTotal(planTotal);}}>Из учебного плана: {planTotal} ч.</button>}</label>
+      <label>Начать с недели<select value={start} onChange={e=>{clear();setStart(Number(e.target.value));}}>{Array.from({length:maxWeeks},(_,i)=><option key={i} value={i+1}>{displayWeek(i+1)} неделя</option>)}</select></label>
+      <label>Подгруппа<select value={common.subgroup} onChange={e=>patchCommon("subgroup",e.target.value==="all"?"all":Number(e.target.value))}><option value={0}>Вся группа</option><option value="all">Все подгруппы отдельно</option>{Array.from({length:Math.max(2,...gids.map(id=>Number(data.groups.find(g=>g.id===id)?.subgroupCount)||2))},(_,i)=><option key={i} value={i+1}>Подгруппа {i+1}</option>)}</select></label>
+      <label>Тип аудитории<select value={common.roomType} onChange={e=>patchCommon("roomType",e.target.value)}><option value="любая">Любая подходящая</option>{data.roomTypes.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label>
+      <div className="fast-load-field"><span>Допустимые аудитории</span><MultiFilterSelect label="Аудитории" options={opts(data.rooms)} values={common.allowedRoomIds} onChange={v=>patchCommon("allowedRoomIds",v)} emptyLabel="По типу аудитории"/></div>
+    </div></div>
+    <div className="sequence-totals"><div><small>Объём дисциплины</small><b>{Number(total)||0} ч.</b></div><div><small>Назначено</small><b>{allocated} ч.</b></div><div className={remaining===0?"balanced":"unbalanced"}><small>{remaining<0?"Превышение":"Осталось распределить"}</small><b>{Math.abs(remaining)} ч.</b></div></div>
+    <div className="quick-add-row" style={{margin:"12px 0"}}><button className="btn ghost sm" onClick={()=>{clear();setRows(old=>[...old,makeRow()]);}}>+ Преподаватель</button><button className="btn ghost sm" onClick={equalize}>Разделить часы поровну</button><button className="btn ghost sm" onClick={()=>{clear();setTotal(36);setRows(old=>Array.from({length:6},(_,i)=>({...makeRow(),...(old[i]||{}),hours:6})));}}>36 ч. / 6 преподавателей</button></div>
+    <div className="table-wrap fast-load-rows"><table><thead><tr><th>Порядок</th><th>Преподаватель</th><th>Ак. ч.</th><th>Часы дисциплины по порядку</th><th>Формат</th><th/></tr></thead><tbody>
+      {rows.map((r,i)=>{const first=cumulative+1; cumulative+=Number(r.hours)||0;const onlyRemote=!!data.teachers.find(t=>t.id===r.teacherId)?.remoteOnly;return <tr key={r.id}>
+        <td><b>{i+1}</b> <button className="btn ghost xs" disabled={!i} onClick={()=>move(i,-1)} title="Выше">↑</button><button className="btn ghost xs" disabled={i===rows.length-1} onClick={()=>move(i,1)} title="Ниже">↓</button></td>
+        <td><SearchableSelect value={r.teacherId} options={teacherOptions} placeholder="Выбрать преподавателя" onChange={v=>patchRow(i,"teacherId",v)}/></td>
+        <td><input style={{width:80}} type="number" min={1} step={1} value={r.hours} onChange={e=>patchRow(i,"hours",e.target.value)}/></td>
+        <td>{Number(r.hours)>0?`${first}–${cumulative}`:"—"}</td>
+        <td><select value={onlyRemote?"remote":r.format} disabled={onlyRemote} onChange={e=>patchRow(i,"format",e.target.value)}><option value="inperson">Очно</option><option value="remote">ДО</option><option value="auto">50% ДО</option></select></td>
+        <td><button className="icon-btn danger" title="Убрать преподавателя" disabled={rows.length<=2} onClick={()=>{clear();setRows(old=>old.filter(x=>x.id!==r.id));}}><Trash2 size={15}/></button></td>
+      </tr>;})}
+    </tbody></table></div>
+    {preview?.signature===signature&&<div className="sequence-preview"><h3>Предварительный график по неделям</h3><p className="avail-hint">В пределах одной недели занятия тоже будут расставляться в порядке преподавателей. Здесь показаны часы, а не конкретные дни и пары.</p><div className="table-wrap"><table><thead><tr><th>Группа</th><th>Порядок</th><th>Преподаватель</th><th>Часы</th><th>Недели</th></tr></thead><tbody>{[...preview.loads].sort((a,b)=>groupOptions.findIndex(g=>g.value===a.groupId)-groupOptions.findIndex(g=>g.value===b.groupId)||a.subgroup-b.subgroup||a.sequenceOrder-b.sequenceOrder).map(l=><tr key={l.id}><td>{data.groups.find(g=>g.id===l.groupId)?.name}{l.subgroup?" · п/г "+l.subgroup:""}</td><td>{l.sequenceOrder}</td><td>{data.teachers.find(t=>t.id===l.teacherId)?.name}</td><td>{l.sequenceHours}</td><td>{Object.entries(l.weeklyPairs).map(([w,n])=>displayWeek(Number(w))+" нед. — "+Number(n)*2+" ч.").join("; ")}</td></tr>)}</tbody></table></div></div>}
+    {msg&&<div className="notice" role="status">{msg}</div>}
+    
+  </Modal>;
+}
+
 function FastLoadEditor({data,set,onClose}){
   const maxWeeks=totalSemesterWeeks(data.config);
   const [gids,setGids]=useState([]),[sequence,setSequence]=useState(false),[defaults,setDefaults]=useState(()=>fastLoadDefaults(data)),[start,setStart]=useState(Math.max(1,Math.min(maxWeeks||1,weekNumberOf(data.config.semesterStart,todayISO())||1))),[rows,setRows]=useState([{id:uid(),override:{}}]),[msg,setMsg]=useState(""),[expanded,setExpanded]=useState([]),[presetName,setPresetName]=useState(""),[bulkFields,setBulkFields]=useState(["typeId","format","roomType","allowedRoomIds","twoRooms","pairing","position","profileSubject","linkInPerson","linkRemote","coKey"]);
@@ -8092,8 +8163,8 @@ function FastLoadEditor({data,set,onClose}){
     if(!window.confirm(summary))return;
     set("loads")(old=>[...old,...result.loads]);onClose();
   };
-  return <Modal title="Быстрое распределение нагрузки" onClose={onClose} modalClass="fast-load-modal">
-    <div style={{display:"grid",gap:12}}>
+  return <Modal title="Быстрое распределение нагрузки" onClose={onClose} modalClass="fast-load-modal" footer={<><div className="modal-footer-summary"><b>{rows.length}</b> строк · <b>{total}</b> ак. ч. · <b>{gids.length}</b> групп</div><div className="modal-footer-buttons"><button className="btn ghost" onClick={onClose}>Отмена</button><button className="btn primary" onClick={submit}>Создать нагрузки и график</button></div></>}>
+    <div className="fast-load-layout">
       <div className="fast-load-common">
         <h3>Группы и общие параметры</h3>
         <div className="fast-load-field-grid">
@@ -8108,24 +8179,24 @@ function FastLoadEditor({data,set,onClose}){
           <label>Подгруппа<select value={String(defaults.subgroup)} onChange={e=>patchDefault("subgroup",e.target.value==="all"?"all":Number(e.target.value))}>{subgroupOptions.map(x=><option key={x.value} value={x.value}>{x.label}</option>)}</select></label>
           <label className="fast-load-check"><input type="checkbox" checked={sequence} onChange={e=>setSequence(e.target.checked)}/> Последовательные преподаватели одной дисциплины</label>
         </div>
-        <details open><summary>Аудитории, ограничения и связи</summary>{extraFields(defaults,patchDefault)}</details>
-        <div className="quick-add-row" style={{marginTop:8}}>
+        <details className="fast-load-advanced"><summary>Аудитории, ограничения и связи{(defaults.roomType!=="любая"||defaults.allowedRoomIds.length||defaults.pairing!=="none"||defaults.position!=="any"||defaults.expectedStudents!==""||defaults.twoRooms||defaults.profileSubject||defaults.linkInPerson||defaults.linkRemote||defaults.coKey)&&<span className="advanced-active"> · настроено</span>}</summary>{extraFields(defaults,patchDefault)}</details>
+        <div className="quick-add-row fast-load-presets">
           <select value="" onChange={e=>{const p=presets.find(x=>x.id===e.target.value);if(p){const d={...fastLoadDefaults(data),...p.settings};d.allowedRoomIds=(d.allowedRoomIds||[]).filter(id=>data.rooms.some(r=>r.id===id));if(!data.roomTypes.some(t=>t.id===d.roomType))d.roomType="любая";if(!data.lessonTypes.some(t=>t.id===d.typeId))d.typeId=data.lessonTypes[0]?.id||"";if(!data.teachers.some(t=>t.id===d.teacherId))d.teacherId="";if(!data.subjects.some(t=>t.id===d.subjectId))d.subjectId="";setDefaults(d);setPresetName(p.name);}}}><option value="">Загрузить сохранённые параметры…</option>{presets.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select>
           <input value={presetName} placeholder="Название шаблона" onChange={e=>setPresetName(e.target.value)}/><button className="btn ghost sm" onClick={savePreset}>Сохранить параметры</button>
           {presets.some(p=>p.name===presetName.trim())&&<button className="btn ghost sm" onClick={()=>{setStoredPresets(presets.filter(p=>p.name!==presetName.trim()));setPresetName("");}}>Удалить шаблон</button>}
         </div>
       </div>
-      <div className="quick-add-row"><h3 style={{margin:0}}>{sequence?"Этапы преподавателей":"Строки назначения"}</h3>{!sequence&&<button className="btn ghost sm" disabled={!gids.length} onClick={fromPlan}>Заполнить из учебного плана</button>}<MultiFilterSelect label="Применить поля" emptyLabel="Нет полей" options={bulkOptions} values={bulkFields} onChange={setBulkFields}/><button className="btn ghost sm" disabled={!bulkFields.length} onClick={applyAll}>Применить общие ко всем</button></div>
+      <div className="quick-add-row fast-load-section-head"><h3 style={{margin:0}}>{sequence?"Этапы преподавателей":"Строки назначения"}</h3>{!sequence&&<button className="btn ghost sm" disabled={!gids.length} onClick={fromPlan}>Заполнить из учебного плана</button>}<MultiFilterSelect label="Применить поля" emptyLabel="Нет полей" options={bulkOptions} values={bulkFields} onChange={setBulkFields}/><button className="btn ghost sm" disabled={!bulkFields.length} onClick={applyAll}>Применить общие ко всем</button></div>
       <small>Новые строки наследуют общие параметры. Измените только исключения; раскрывайте «Параметры» для индивидуальных связей, аудиторий и подгрупп.</small>
-      <div className="table-wrap"><table className="fast-load-rows"><thead><tr>{sequence?<th>Этап</th>:<th>Дисциплина / вид занятия</th>}<th>Преподаватель</th><th>Ак. ч.</th><th>Формат</th><th>Параметры</th></tr></thead><tbody>{rows.map((r,i)=>{
+      <div className="table-wrap fast-load-table"><table className="fast-load-rows"><thead><tr>{sequence?<th>Этап</th>:<th>Дисциплина / вид занятия</th>}<th>Преподаватель</th><th>Ак. ч.</th><th>Формат</th><th>Параметры</th></tr></thead><tbody>{rows.map((r,i)=>{
         const v=effectiveRows[i],change=(k,val)=>patchRow(r.id,k,val),open=expanded.includes(r.id);
         return <Fragment key={r.id}><tr><td>{sequence?<><b>{i+1}</b> <button className="btn ghost xs" disabled={!i} onClick={()=>move(i,-1)}>↑</button><button className="btn ghost xs" disabled={i===rows.length-1} onClick={()=>move(i,1)}>↓</button></>:<><SearchableSelect value={v.subjectId} options={subjectOptions} onChange={x=>change("subjectId",x)} placeholder="Дисциплина"/>{typeSelect(v.typeId,x=>change("typeId",x))}</>}</td><td><SearchableSelect value={v.teacherId} options={teacherOptions} onChange={x=>change("teacherId",x)} placeholder="Преподаватель"/></td><td><input type="number" min={1} value={v.hours} onChange={e=>change("hours",e.target.value)} style={{width:66}}/></td><td>{formatSelect(v.format,x=>change("format",x),v.teacherId)}{v.format==="auto"&&!data.teachers.find(t=>t.id===v.teacherId)?.remoteOnly&&!isLectureLessonTypeName(data.lessonTypes.find(t=>t.id===v.typeId)?.name)&&!isPracticalLessonTypeName(data.lessonTypes.find(t=>t.id===v.typeId)?.name)&&<small>Для этого вида автопланировщик использует очный режим.</small>}</td><td><div className="quick-add-row"><button className="btn ghost sm" onClick={()=>setExpanded(old=>open?old.filter(id=>id!==r.id):[...old,r.id])}>{open?"Свернуть":"Параметры"}</button><button className="btn ghost xs" title="Скопировать строку" onClick={()=>setRows(old=>[...old.slice(0,i+1),{id:uid(),override:{...r.override}},...old.slice(i+1)])}>Копия</button><button className="icon-btn danger" title="Удалить строку" disabled={rows.length===1} onClick={()=>setRows(old=>old.filter(x=>x.id!==r.id))}><Trash2 size={14}/></button></div><small>{[v.linkInPerson?"Очный поток":"",v.linkRemote?"ДО-связь":"",v.coKey?"Связка "+v.coKey:"",v.allowedRoomIds.length?v.allowedRoomIds.length+" каб.":"",v.subgroup==="all"?"Все п/г":v.subgroup?"п/г "+v.subgroup:""].filter(Boolean).join(" · ")|| (Object.keys(r.override).length?"Индивидуальные":"Общие параметры")}</small></td></tr>
           {open&&<tr><td colSpan={5}><div className="fast-load-details">{extraFields(v,change,true)}<button className="btn ghost sm" onClick={()=>setRows(old=>old.map(x=>x.id===r.id?{...x,override:{}}:x))}>Вернуть общие параметры</button></div></td></tr>}</Fragment>;
       })}</tbody></table></div>
-      <div className="quick-add-row"><button className="btn ghost sm" onClick={()=>setRows(old=>[...old,{id:uid(),override:{}}])}>+ {sequence?"Этап":"Строка"}</button><b>{total} ак.ч. по строкам · {gids.length} групп</b></div>
+      <div className="quick-add-row"><button className="btn ghost sm" onClick={()=>setRows(old=>[...old,{id:uid(),override:{}}])}>+ {sequence?"Этап":"Строка"}</button></div>
       <small>Связанные строки получают общий недельный график. Часы учитываются с лимитом 36 ак.ч. на группу. {sequence?"Этапы фиксируются и выполняются по порядку, без потоков и параллельных связок.":"Остальные строки распределяются независимо."}</small>
       {msg&&<div className="notice" role="status">{msg}</div>}
-      <div className="modal-actions"><button className="btn ghost" onClick={onClose}>Отмена</button><button className="btn primary" onClick={submit}>Создать нагрузки и график</button></div>
+      
     </div>
   </Modal>;
 }
@@ -8152,6 +8223,7 @@ function LoadsPanel({ data, set, openStreamLoadId = "", onStreamRequestHandled =
   const { loads, groups, teachers, subjects, lessonTypes, departments, specialties, config } = data;
   const setLoads = set("loads");
   const [fastLoadOpen,setFastLoadOpen]=useState(false);
+  const [sequenceLoadOpen,setSequenceLoadOpen]=useState(false);
   const [streamTemplatesOpen,setStreamTemplatesOpen]=useState(false);
   const [search, setSearch] = useState("");
   const [filterSpec, setFilterSpec] = useState("");
@@ -9073,9 +9145,11 @@ function LoadsPanel({ data, set, openStreamLoadId = "", onStreamRequestHandled =
 
 
       <div className="quick-add-row" style={{ flexWrap: "wrap" }}>
-        <button className="btn primary sm" onClick={()=>setFastLoadOpen(true)}>Быстрое распределение / несколько преподавателей</button>
+        <button className="btn primary sm" onClick={()=>setFastLoadOpen(true)}>Быстрое распределение нагрузки</button>
+        <button className="btn primary sm" onClick={()=>setSequenceLoadOpen(true)}>Несколько преподавателей на одну дисциплину</button>
         <button className="btn ghost sm" onClick={()=>setStreamTemplatesOpen(v=>!v)}>Шаблоны и список потоков</button>
       </div>
+      {sequenceLoadOpen&&<SequenceLoadEditor data={data} set={set} onClose={()=>setSequenceLoadOpen(false)}/>}
       {fastLoadOpen&&<FastLoadEditor data={data} set={set} onClose={()=>setFastLoadOpen(false)}/>}
       {streamTemplatesOpen&&<StreamTemplatesPanel data={data} set={set}/>}
       <div className="quick-add-row" style={{ flexWrap: "wrap" }}>
@@ -11271,20 +11345,21 @@ function csvEscape(v) {
 
 /* ============================== Расписание (admin) ============================== */
 
-function Modal({ title, onClose, children, backdropClass = "", modalClass = "" }) {
+function Modal({ title, onClose, children, backdropClass = "", modalClass = "", footer = null }) {
+  const titleId=useId();
   return (
     <div className={`modal-backdrop${backdropClass ? ` ${backdropClass}` : ""}`} onClick={onClose}>
-      <div className={`modal${modalClass ? ` ${modalClass}` : ""}`} onClick={(e) => e.stopPropagation()}>
+      <div className={`modal${modalClass ? ` ${modalClass}` : ""}${footer ? " modal-with-footer" : ""}`} role="dialog" aria-modal="true" aria-labelledby={titleId} onClick={e=>e.stopPropagation()}>
         <div className="modal-head">
-          <h3>{title}</h3>
-          <button className="icon-btn" onClick={onClose}><X size={16} /></button>
+          <h3 id={titleId}>{title}</h3>
+          <button type="button" className="icon-btn modal-close" title="Закрыть" aria-label="Закрыть" onClick={onClose}><X size={20}/></button>
         </div>
         <div className="modal-body">{children}</div>
+        {footer&&<div className="modal-footer">{footer}</div>}
       </div>
     </div>
   );
 }
-
 
 function GroupGraphQuickModal({ data, groupId, currentWeek = 1, setGraphLoads, onSaveGraphNow, onClose, onChangeGroup }) {
   const group = (data.groups || []).find((g) => String(g.id) === String(groupId));
@@ -26182,7 +26257,7 @@ function computeScheduleConflicts(data) {
   const seqRanges=new Map();
   for(const o of occ){
     const teacher=teacherMap.get(o.teacherId);
-    if(o.inst.format!=="remote"&&teacherInPersonBlocked(teacher,o.a.day,o.a.period))conflicts.push({kind:"calendar",severity:"critical",date:o.date,text:`${teacher.name}: очное занятие запрещено`});
+    if(o.inst.format!=="remote"&&teacherInPersonBlocked(teacher,o.a.day,o.a.period,[weekNumberOf(data.config.semesterStart,o.date)]))conflicts.push({kind:"calendar",severity:"critical",date:o.date,text:`${teacher.name}: очное занятие запрещено`});
     const l=sequenceLoads.get(String(o.inst.loadId||""));if(!l?.sequenceId)continue;
     const t=o.date+"|"+String(o.a.period).padStart(3,"0");const key=l.sequenceId+"|"+l.sequenceOrder, r=seqRanges.get(key)||{l,min:t,max:t};if(t<r.min)r.min=t;if(t>r.max)r.max=t;seqRanges.set(key,r);
   }
@@ -26938,7 +27013,7 @@ function assessmentPlacementConflict(data,inst,day,period,roomIds,weekOverride=0
   if(!inst||!data?.config?.semesterStart)return null;
   if(!inst.isScheduleEvent){
     const teacher=(data.teachers||[]).find(t=>String(t.id)===String(inst.teacherId));
-    if(inst.format!=="remote"&&teacherInPersonBlocked(teacher,day,period))return {ok:false,reason:"Преподаватель может вести эту пару только дистанционно"};
+    if(inst.format!=="remote"&&teacherInPersonBlocked(teacher,day,period,weekOverride?[Number(weekOverride)]:weekNumbersForInstance(data.config,inst)))return {ok:false,reason:"Преподаватель может вести эту пару только дистанционно"};
     if(inst.format!=="remote"&&(data.subjects||[]).find(x=>x.id===inst.subjectId)?.requiresChalkboard&&(roomIds||[]).filter(Boolean).some(id=>!data.rooms.find(r=>r.id===id)?.hasChalkboard))return {ok:false,reason:"Нужна аудитория с меловой доской"};
     const row=(data.loads||[]).find(l=>l.id===inst.loadId);
     if(row?.sequenceId&&teachingSequenceConflict(loadByIdIndex(data),inst,day,period,weekOverride?[Number(weekOverride)]:weekNumbersForInstance(data.config,inst),data.schedule?.assignment,new Map((data.schedule?.instances||[]).map(i=>[String(i.instId),i])),i=>weekNumbersForInstance(data.config,i)))return {ok:false,reason:"Нарушен порядок преподавателей в последовательной нагрузке"};
@@ -33924,7 +33999,7 @@ input[type="text"], select { width: 100%; }
 
 .modal-backdrop { position: fixed; inset: 0; background: rgba(27,36,48,0.55); display: flex; align-items: center; justify-content: center; z-index: 50; }
 .modal-backdrop.slot-picker-backdrop { background: rgba(27,36,48,0.26); }
-.slot-picker-modal { width: 470px; }
+.modal.slot-picker-modal { width: 520px; }
 .slot-highlight-legend { display:flex; align-items:center; flex-wrap:wrap; gap:5px; margin:0 0 10px; font-size:10.5px; color:var(--ink-soft); }
 .slot-highlight-legend span { width:12px; height:12px; display:inline-block; border-radius:3px; margin-left:5px; }
 .slot-highlight-legend .legend-free { background:#eaf8ef; border:2px solid #50a66c; margin-left:0; }
@@ -33953,7 +34028,7 @@ input[type="text"], select { width: 100%; }
 .group-graph-save-status{font-size:12px;color:var(--muted,#667085);min-height:18px}
 .group-graph-save-status.dirty{color:#9a5b00;font-weight:700}
 @media(max-width:900px){.modal.group-graph-quick-modal{width:98vw!important;max-width:98vw!important;height:94vh}.group-graph-quick-table .time-col{width:250px!important;min-width:250px!important;max-width:250px!important}}
-.modal { background: #fff; border-radius: 12px; width: 420px; max-width: 90vw; max-height: 80vh; overflow-y: auto; box-shadow: 0 20px 60px rgba(0,0,0,0.3); }
+.modal { background: #fff; border-radius: 12px; width: 560px; max-width: calc(100vw - 32px); max-height: calc(100dvh - 32px); overflow-y: auto; box-shadow: 0 20px 60px rgba(0,0,0,0.3); }
 .modal.schedule-event-modal{width:min(1200px,calc(100vw - 32px))!important;max-width:min(1200px,calc(100vw - 32px))!important;max-height:92vh!important}
 .exam-groups-picker{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:7px;max-height:220px;overflow:auto;margin:10px 0 16px}
 .exam-groups-picker label,.exam-weeks-picker label{display:flex;align-items:center;gap:7px;border:1px solid var(--line);border-radius:8px;padding:8px;cursor:pointer;background:#fff}
@@ -34224,10 +34299,28 @@ input[type="text"], select { width: 100%; }
 .fast-load-details { background:var(--surface, #f8fafc); padding:10px; border:1px solid var(--border); border-radius:8px; }
 .fast-load-details > button { margin-top:10px; }
 .fast-load-rows td { vertical-align:top; }
+.sequence-totals { display:flex; flex-wrap:wrap; gap:12px; margin:14px 0; }
+.sequence-totals > div { background:#f4f6f8; border:1px solid #dfe4ea; border-radius:8px; padding:12px 18px; flex:1; min-width:140px; }
+.sequence-totals small { display:block; }
+.sequence-totals b { display:block; margin-top:5px; font-size:23px; }
+.sequence-totals .balanced { background:#eaf7ef; color:#215d38; }
+.sequence-totals .unbalanced { background:#fff3dc; color:#865a11; }
+.sequence-preview { margin-top:18px; padding:12px; border:1px solid var(--line); border-radius:8px; }
 .fast-load-modal { width:min(1250px,96vw) !important; max-width:96vw !important; }
 .fast-load-modal .table-wrap { min-height:170px; overflow:visible; }
 .fast-load-modal .ss-wrap { min-width:155px; }
 .avail-hint { font-size: 12.5px; color: var(--ink-soft); margin: 0 0 14px; line-height: 1.5; }
+.teacher-availability-modal { width:min(1100px,96vw)!important; max-width:96vw!important; }
+.availability-grid-scroll { overflow-x:auto; padding-bottom:6px; }
+.wide-availability-grid { gap:8px!important; }
+.availability-legend { display:flex; flex-wrap:wrap; gap:8px; margin:12px 0; }
+.availability-state { border:1px solid; border-radius:7px; padding:7px 12px; font-size:12px; font-weight:650; text-align:center; }
+.availability-state.free { background:#eaf7ef; color:#215d38; border-color:#a9d8b8; }
+.availability-state.remote { background:#eaf2ff; color:#1e4f9e; border-color:#a6c5f6; }
+.availability-state.blocked { background:#fcecec; color:#9f3030; border-color:#e8a4a4; }
+.availability-slot { min-height:48px; cursor:pointer; padding:6px; }
+.availability-slot:hover { box-shadow:inset 0 0 0 2px currentColor; }
+.wide-availability-grid .avail-time { font-size:11px; }
 .avail-grid { display: grid; gap: 4px; align-items: stretch; }
 .avail-cell { font-size: 11px; color: var(--ink-soft); text-align: center; padding: 2px; }
 .avail-headcell { font-weight: 700; }
@@ -34647,6 +34740,127 @@ input[type="text"], select { width: 100%; }
 .event-editor-kind-grid{grid-template-columns:minmax(180px,.45fr) minmax(260px,1.55fr)!important}
 .substitutions-table tbody td.changed-field,.substitutions-table tbody tr:hover td.changed-field{background:#fff0b8!important;box-shadow:inset 4px 0 0 #d79d00;color:#423110;font-weight:700}
 .substitutions-table td.changed-field .computer-hint{font-weight:400;color:#815c18}
+
+/* Shared dialog design — controls are consistently sized, while schedule grids keep their existing density. */
+.modal-backdrop { padding:16px; box-sizing:border-box; background:rgba(22,33,49,.46); }
+.modal, .modal-card { border:1px solid #dfe5ed; border-radius:16px; color:#1b2430; box-shadow:0 24px 70px rgba(18,30,47,.25); }
+.modal { overscroll-behavior:contain; scrollbar-width:thin; }
+.modal-head { position:sticky; top:0; z-index:12; background:#fff; padding:16px 24px; min-height:60px; box-sizing:border-box; gap:16px; border-bottom:1px solid #e3e8ef; border-radius:16px 16px 0 0; }
+.modal-head h3, .modal-title-row h3 { font-size:18px; font-weight:750; line-height:1.35; letter-spacing:-.015em; }
+.modal-close { width:34px; height:34px; justify-content:center; align-items:center; flex:0 0 34px; border:1px solid #e5e9ef; color:#52657a; background:#f7f9fc; border-radius:8px; }
+.modal-close:hover { background:#e9eff7; color:#1e3a5f; }
+.modal-body { padding:22px 24px; font-size:14px; line-height:1.5; min-width:0; }
+.modal .field { display:flex; flex-direction:column; gap:6px; min-width:0; }
+.modal .field>span { font-size:12px; font-weight:700; color:#526174; }
+.modal input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=color]), .modal select, .modal textarea { box-sizing:border-box; max-width:100%; min-height:36px; border:1px solid #cfd8e4; border-radius:8px; background:#fff; color:#1b2430; font-size:13px; padding:7px 10px; }
+.modal input[type=checkbox],.modal input[type=radio],.mf-popover input[type=checkbox] { accent-color:#2f6fb0; width:16px; height:16px; flex:0 0 16px; }
+.modal .btn, .modal-footer .btn { justify-content:center; min-height:36px; border-radius:8px; line-height:1.25; }
+.modal .btn.sm { min-height:32px; }
+.modal .btn.xs { min-height:28px; padding:4px 8px; }
+.modal .btn.ghost { border-color:#d6dfe9; background:#fff; }
+.modal .btn.ghost:hover { background:#f0f5fa; }
+.modal .btn.primary { color:#fff; background:#1e3a5f; }
+.modal .btn.primary:hover:not(:disabled) { background:#2b527e; }
+.modal .btn:disabled { opacity:.48; }
+.modal .notice { border:1px solid #d7e2ee; background:#f2f6fb; border-radius:8px; }
+.modal .notice.warning { background:#fff7df; border-color:#ead49b; color:#785a17; }
+.modal .modal-actions { flex-wrap:wrap; align-items:center; border-top:1px solid #e3e8ef; padding-top:14px; margin-top:20px; }
+.modal:not(.modal-with-footer) > .modal-body > .modal-actions:last-child { position:sticky; bottom:0; z-index:11; background:#fff; padding:12px 24px; margin:18px -24px -22px; box-shadow:0 -4px 12px rgba(24,38,57,.035); }
+.modal.modal-with-footer { display:flex; flex-direction:column; overflow:hidden; }
+.modal-with-footer > .modal-head { flex:none; position:relative; }
+.modal-with-footer > .modal-body { flex:1 1 auto; min-height:0; overflow:auto; overscroll-behavior:contain; scrollbar-width:thin; }
+.modal-footer { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:14px 24px; background:#fff; border-top:1px solid #e3e8ef; flex:none; }
+.modal-footer-summary { font-size:13px; color:#526174; }
+.modal-footer-buttons { display:flex; align-items:center; justify-content:flex-end; gap:8px; flex-wrap:wrap; margin-left:auto; }
+.modal-footer-buttons .btn { min-height:40px; }
+.modal.group-graph-quick-modal .modal-body { padding:14px 16px 16px; }
+.modal.room-picker-modal .modal-body { min-height:0; }
+
+/* Dropdowns are rendered above dialogs, never in the grid flow. */
+.mf-select { position:relative; min-width:0; font-family:Manrope,Arial,sans-serif; }
+.mf-trigger { width:100%; min-height:36px; padding:8px 10px; display:flex; align-items:center; gap:8px; background:#fff; border:1px solid #cfd8e4; border-radius:8px; color:#26384d; font:600 12px/1.35 Manrope,Arial,sans-serif; cursor:pointer; box-sizing:border-box; text-align:left; }
+.mf-trigger:hover,.mf-trigger[aria-expanded=true] { border-color:#5081b7; background:#f7faff; }
+.mf-trigger:focus-visible { outline:2px solid #2f6fb0; outline-offset:2px; }
+.mf-trigger.active { border-color:#adc7e2; background:#f3f8ff; }
+.mf-label { flex:0 0 auto; font-weight:650; }
+.mf-value { margin-left:auto; color:#65778a; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
+.mf-trigger.active .mf-value { color:#1e5187; font-weight:700; }
+.mf-chevron { width:7px; height:7px; border-bottom:1.6px solid currentColor; border-right:1.6px solid currentColor; transform:rotate(45deg); margin:0 2px 3px 1px; flex:none; }
+.mf-trigger[aria-expanded=true] .mf-chevron { transform:rotate(225deg); margin-top:4px; }
+.mf-select.compact .mf-trigger { min-height:30px; padding:5px 8px; }
+.anchored-panel { position:fixed; z-index:1600; box-sizing:border-box; background:#fff; color:#1b2430; box-shadow:0 12px 34px rgba(30,48,72,.19); border:1px solid #d5deea; border-radius:12px; font-family:Manrope,Arial,sans-serif; }
+.mf-popover { display:flex; flex-direction:column; padding:10px; overflow:hidden; gap:8px; }
+.mf-panel-head { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:0 2px; font-size:14px; flex:none; }
+.mf-search { width:100%; min-height:36px; box-sizing:border-box; padding:8px 10px; border:1px solid #cfd8e4; border-radius:7px; font-size:13px; flex:none; }
+.mf-actions { display:flex; align-items:center; gap:6px; flex-wrap:wrap; flex:none; }
+.mf-actions .btn { font-size:11.5px; padding:6px 9px; }
+.mf-options { overflow:auto; overscroll-behavior:contain; flex:1 1 auto; min-height:0; border-top:1px solid #e8edf3; border-bottom:1px solid #e8edf3; padding:4px 0; scrollbar-width:thin; }
+.mf-options label { display:flex; align-items:center; gap:9px; padding:8px 9px; border-radius:6px; font-size:13px; line-height:1.3; cursor:pointer; }
+.mf-options label:hover { background:#f2f6fb; }
+.mf-options label.selected { background:#eaf3ff; color:#1d4e83; font-weight:650; }
+.mf-options input { margin:0; }
+.mf-panel-footer { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:12px; color:#56677a; flex:none; }
+.mf-panel-footer .btn { color:white; }
+.ss-dropdown.anchored-panel { min-width:0; max-width:none; padding:4px; overflow:auto; scrollbar-width:thin; }
+.ss-dropdown.anchored-panel .ss-item { padding:9px 10px; border-radius:6px; font-size:13px; overflow-wrap:anywhere; }
+.ss-dropdown.anchored-panel .ss-item.highlighted:not(.disabled),.ss-dropdown.anchored-panel .ss-item.on:not(.disabled) { background:#eaf3ff; color:#205389; }
+.ss-wrap .ss-input { box-sizing:border-box; }
+
+/* Batch assignment — consistent sections, no giant empty region around the table. */
+.fast-load-modal { width:min(1250px,calc(100vw - 32px))!important; max-width:calc(100vw - 32px)!important; max-height:calc(100dvh - 32px)!important; }
+.fast-load-modal .modal-body { background:#f5f7fa; }
+.fast-load-layout { display:grid; gap:16px; min-width:0; }
+.fast-load-common { background:#fff; border:1px solid #dfe5ed; border-radius:12px; padding:18px; }
+.fast-load-common h3, .fast-load-section-head h3, .sequence-preview h3 { margin:0 0 14px; font-size:16px; color:#23364d; font-weight:750; }
+.fast-load-field-grid { grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr)); gap:14px 16px; }
+.fast-load-field-grid>label,.fast-load-field-grid>.fast-load-field { gap:6px; font-size:12px; line-height:1.35; color:#526174; font-weight:650; }
+.fast-load-field-grid>label small,.fast-load-field-grid>.fast-load-field small { font-size:11px; color:#64748b; font-weight:400; }
+.fast-load-field-grid>label.fast-load-check { align-self:end; min-height:36px; gap:7px; padding:6px 7px; border-radius:7px; background:#f6f8fb; color:#344960; }
+.fast-load-field .mf-trigger { min-height:38px; }
+.fast-load-field .mf-trigger .mf-label { display:none; }
+.fast-load-field .mf-trigger .mf-value { margin-left:0; flex:1; text-align:left; }
+.fast-load-common .fast-load-advanced { margin-top:16px; padding-top:12px; border-top:1px solid #e3e8ef; }
+.advanced-active { font-size:12px; color:#2f6fb0; font-weight:650; }
+.fast-load-common .fast-load-advanced>summary { color:#294e75; font-size:13px; margin-bottom:0; padding:5px 0; }
+.fast-load-common .fast-load-advanced[open]>summary { margin-bottom:12px; }
+.fast-load-modal .quick-add-row { flex-wrap:wrap; gap:8px; margin-bottom:0; }
+.fast-load-modal .fast-load-presets { padding-top:14px; margin-top:14px; border-top:1px solid #e3e8ef; }
+.fast-load-presets>select { flex:1 1 235px; width:auto; min-width:0; }
+.fast-load-presets>input { flex:1 1 170px; min-width:0; width:auto; }
+.fast-load-section-head { padding:4px 0 0; }
+.fast-load-section-head h3 { flex:1 1 175px; }
+.fast-load-section-head>.mf-select { flex:0 1 210px; }
+.fast-load-modal .table-wrap { min-height:0; max-width:100%; overflow-x:auto; background:#fff; border:1px solid #dfe5ed; border-radius:10px; }
+.fast-load-modal .table-wrap>table { margin:0; min-width:720px; }
+.fast-load-modal .table-wrap th { background:#edf2f7; color:#526174; padding:11px 12px; text-transform:none; letter-spacing:0; font-size:12px; }
+.fast-load-modal .table-wrap td { padding:10px 12px; border-color:#e6ebf1; }
+.fast-load-modal .table-wrap tr:last-child>td { border-bottom:0; }
+.fast-load-modal .table-wrap td>.ss-wrap+select { margin-top:6px; }
+.fast-load-modal .table-wrap td .quick-add-row { flex-wrap:nowrap; }
+.fast-load-modal .table-wrap td small { display:block; font-size:11px; color:#64748b; margin-top:6px; }
+.fast-load-modal .ss-wrap { min-width:0; }
+.fast-load-table .fast-load-rows th:nth-child(1),.fast-load-table .fast-load-rows th:nth-child(2) { width:26%; }
+.fast-load-table .fast-load-rows th:nth-child(3) { width:80px; }
+.fast-load-table .fast-load-rows th:nth-child(4) { width:18%; }
+.fast-load-details { background:#f5f8fc; border:1px solid #dce5ef; padding:14px; border-radius:9px; }
+.fast-load-modal .avail-hint { color:#536579; font-size:13px; }
+.sequence-totals>div { background:#fff; border-color:#dfe5ed; }
+.sequence-preview { background:#fff; }
+.teacher-availability-modal .availability-parity-toggle { background:#f7f9fc; border-color:#dfe5ed; }
+.teacher-availability-modal .availability-slot { min-height:52px; }
+@media(max-width:760px) {
+  .modal-backdrop { padding:8px; }
+  .modal, .fast-load-modal { max-width:calc(100vw - 16px)!important; max-height:calc(100dvh - 16px)!important; border-radius:12px; }
+  .modal-head { padding:12px 14px; min-height:54px; }
+  .modal-head h3 { font-size:16px; }
+  .modal-body { padding:14px; }
+  .modal-footer { padding:12px 14px; flex-wrap:wrap; }
+  .modal-footer-buttons { margin-left:0; flex:1 1 100%; }
+  .modal-footer-buttons .btn { flex:1 1 auto; }
+  .modal:not(.modal-with-footer) > .modal-body > .modal-actions:last-child { margin:14px -14px -14px; padding:10px 14px; }
+  .fast-load-common { padding:13px; }
+  .fast-load-field-grid { gap:12px; }
+}
 `;
 
 /* v1554 visual language: mixed bell schedule and substitutions. */
