@@ -132,6 +132,37 @@ function isTeacherUnavailableForWeeks(teacher, day, period, weeks) {
   const list = Array.isArray(weeks) && weeks.length ? weeks : [null];
   return list.some((w) => isTeacherUnavailable(teacher, day, period, w));
 }
+// Ordered teaching blocks and format-specific availability.
+function teacherInPersonBlocked(teacher, day, period) {
+  return !!teacher && (!!teacher.remoteOnly || (teacher.inpersonUnavailable || []).includes(slotOf(day,period)));
+}
+function teachingSequenceConflict(loadById, inst, day, period, weeks, assignment, instanceById, weeksFor) {
+  const row=loadById.get(String(inst.loadId||""));
+  if(!row?.sequenceId) return false;
+  const rank=Number(row.sequenceOrder), proposed=(weeks||[]).map(w=>Number(w)*10000+Number(day)*100+Number(period));
+  if(!proposed.length) return false;
+  for(const [id,a] of Object.entries(assignment||{})){
+    if(String(id)===String(inst.instId)||!a) continue;
+    const other=instanceById.get(String(id)), peer=loadById.get(String(other?.loadId||""));
+    if(!peer || peer.sequenceId!==row.sequenceId || Number(peer.sequenceOrder)===rank) continue;
+    const times=(weeksFor(other,a)||[]).map(w=>Number(w)*10000+Number(a.day)*100+Number(a.period));
+    if(!times.length)continue;
+    if(Number(peer.sequenceOrder)<rank ? Math.max(...times)>=Math.min(...proposed) : Math.min(...times)<=Math.max(...proposed))return true;
+  }
+  return false;
+}
+function sequenceWeekError(rows, target, week, value) {
+  if(!target?.sequenceId || !(Number(value)>0))return "";
+  const others=rows.filter(l=>l.sequenceId===target.sequenceId && l.id!==target.id);
+  for(const l of others){
+    const ws=Object.keys(l.weeklyPairs||{}).filter(w=>Number(l.weeklyPairs[w])>0).map(Number);
+    if(ws.some(w=>Number(l.sequenceOrder)<Number(target.sequenceOrder)?w>week:w<week))return "Нарушена последовательность преподавателей: сначала предыдущий этап.";
+  }
+  const total=Object.entries(target.weeklyPairs||{}).reduce((a,[w,v])=>a+(Number(w)===Number(week)?0:Number(v)||0),0)+Number(value);
+  if(Number(target.sequenceHours)>0 && total*2>Number(target.sequenceHours))return "Превышен объём часов этого этапа.";
+  return "";
+}
+
 function isStaffTeacher(teacher) {
   return (teacher?.employmentType || "staff") === "staff";
 }
@@ -274,6 +305,7 @@ function splitTags(v) {
 function roomMeetsSubject(room, subject, requiredCapacity=0) {
   if (!room) return { ok:false, reason:"Аудитория не найдена" };
   if (subject?.requiresComputerRoom && !room.hasComputers) return { ok:false, reason:"нужна аудитория с компьютерами" };
+  if(subject?.requiresChalkboard && !room.hasChalkboard)return {ok:false,reason:"Нужна меловая доска"};
   if (subject?.requiresArtRoom && !room.isArtRoom) return { ok:false, reason:"нужен художественный кабинет" };
   if (subject?.requiredRoomTypeId && room.typeId !== subject.requiredRoomTypeId) return { ok:false, reason:"не подходит тип аудитории" };
   // v1599: вместимость — мягкое предпочтение, а не запрет.
@@ -1384,7 +1416,7 @@ function buildSeed() {
 
 function isPracticalLessonTypeName(name) {
   const n = String(name || "").trim().toLowerCase();
-  return n === "пр" || n.startsWith("пр ") || n.startsWith("пр.") || n.startsWith("практич");
+  return n === "пр" || n === "практика" || n.startsWith("пр ") || n.startsWith("пр.") || n.startsWith("практич");
 }
 function isLectureLessonTypeName(name) {
   const n = String(name || "").trim().toLowerCase();
@@ -1759,6 +1791,13 @@ function canPlace(assignment, instances, rooms, instId, day, period, roomId, ext
   const assignmentEntries = Object.entries(assignment || {});
   const inst = instanceById.get(String(instId));
   if (!inst) return { ok: false, reason: "Занятие не найдено" };
+  if(dataContext){
+    const teacher=(dataContext.teachers||[]).find(t=>t.id===inst.teacherId);
+    if(inst.format!=="remote"&&teacherInPersonBlocked(teacher,day,period))return {ok:false,reason:"Преподаватель может вести эту пару только дистанционно"};
+    const row=(dataContext.loads||[]).find(l=>l.id===inst.loadId);
+    if(row?.sequenceId && teachingSequenceConflict(new Map(dataContext.loads.map(l=>[String(l.id),l])),inst,day,period,weekNumbersForInstance(dataContext.config,inst),assignment,instanceById,i=>weekNumbersForInstance(dataContext.config,i)))return {ok:false,reason:"Нарушен порядок преподавателей в последовательной нагрузке"};
+    if(inst.format!=="remote"&&(dataContext.subjects||[]).find(x=>x.id===inst.subjectId)?.requiresChalkboard&&[roomId,extraRoomId].filter(Boolean).some(id=>!rooms.find(r=>r.id===id)?.hasChalkboard))return {ok:false,reason:"Нужна аудитория с меловой доской"};
+  }
 
   const proposedAssignment = { ...(assignment?.[instId] || {}), day:Number(day), period:Number(period), half:proposedHalf ?? assignment?.[instId]?.half ?? null };
   const proposedVisibleWeeks = dataContext ? visibleWeeksForAssignedOccurrence(dataContext, inst, proposedAssignment) : null;
@@ -1812,6 +1851,7 @@ function canPlace(assignment, instances, rooms, instId, day, period, roomId, ext
       if (!inst.dedicatedRoomId && inst.allowedRoomIds && inst.allowedRoomIds.length > 0 && !inst.allowedRoomIds.some((rid) => roomIdsEquivalent(rooms, rid, selectedRoom.id))) return {ok:false,reason:"Одна из аудиторий не входит в список допустимых для занятия"};
       if (!inst.dedicatedRoomId && (!inst.allowedRoomIds || inst.allowedRoomIds.length === 0) && inst.roomType !== "любая" && selectedRoom.typeId !== inst.roomType) return {ok:false,reason:"Нужна аудитория другого типа"};
       if (inst.requiresComputer && !selectedRoom.hasComputers) return {ok:false,reason:"Все назначенные аудитории должны быть с компьютерами"};
+      if(inst.requiresChalkboard && !selectedRoom.hasChalkboard)return {ok:false,reason:"Нужна меловая доска"};
       if (inst.requiresArt && !selectedRoom.isArtRoom) return {ok:false,reason:"Все назначенные аудитории должны быть художественными кабинетами"};
       if (inst.requiredRoomTypeId && selectedRoom.typeId !== inst.requiredRoomTypeId) return {ok:false,reason:"Дисциплина требует другой тип аудитории"};
     }
@@ -2934,6 +2974,10 @@ function generateSchedule(data, prior, perfScope = null) {
   // расписания сразу после редактирования, не только после полного пересчёта.
   // В служебном режиме возвращаем только канонический набор экземпляров,
   // не запуская тяжёлую авторасстановку.
+  const sequenceLoadMap=new Map(loads.map(l=>[String(l.id),l]));
+  for(const i of instances)if(!i.isScheduleEvent){
+    i.requiresChalkboard=!!subjectById[i.subjectId]?.requiresChalkboard;
+  }
   if (perfScope?.instancesOnly) {
     return { assignment: {}, unplaced: instances.map((i) => i.instId), stats: emptyStats(), instances, locked: [] };
   }
@@ -2944,6 +2988,7 @@ function generateSchedule(data, prior, perfScope = null) {
 
   const shuffledRooms = [...rooms].sort(() => Math.random() - 0.5);
   const byInst = Object.fromEntries(instances.map((i) => [i.instId, i]));
+  const sequenceInstanceMap=new Map(instances.map(i=>[String(i.instId),i]));
   const instIdSet = new Set(instances.map((i) => i.instId));
 
   const busyGroupOccupants = new Map(); // `${sk}|${groupId}` -> Set(instId)
@@ -3035,6 +3080,7 @@ function generateSchedule(data, prior, perfScope = null) {
     // разрешены только для ручного размещения. Автогенератор никогда не должен
     // выбирать их — даже если такая аудитория указана как закреплённая/допустимая.
     opts = opts.filter((r) => !r.isExternal);
+    if(inst.requiresChalkboard || subjectById[inst.subjectId]?.requiresChalkboard)opts=opts.filter(r=>r.hasChalkboard);
     if (inst.requiredRoomTypeId) opts = opts.filter((r)=>r.typeId===inst.requiredRoomTypeId);
     if (inst.requiredEquipment) opts = opts.filter((r)=>splitTags(inst.requiredEquipment).every((x)=>new Set(splitTags(r.equipment)).has(x)));
     if (!inst.twoRooms) opts = opts.filter((r) => roomFitsCapacity(r, {...inst, requiredCapacity:Math.max(Number(inst.requiredCapacity)||0, Number(inst.minRoomCapacity)||0)}));
@@ -3244,6 +3290,8 @@ function generateSchedule(data, prior, perfScope = null) {
     // последний резерв, если иначе нагрузка останется неразмещённой. Для
     // совместителей/ГПХ недоступность остаётся абсолютным запретом.
     const slotTeacher = teacherById[inst.teacherId];
+    if(inst.format!=="remote"&&teacherInPersonBlocked(slotTeacher,day,period))return false;
+    if(sequenceLoadMap.get(String(inst.loadId||""))?.sequenceId&&teachingSequenceConflict(sequenceLoadMap,inst,day,period,weeksOf(inst),assignment,sequenceInstanceMap,weeksOf))return false;
     if (!allowUnavailableTeacher && !inst.isVacancyTeacher && isTeacherUnavailableForWeeks(slotTeacher, day, period, inst.weeks) && !isStaffTeacher(slotTeacher)) return false;
     if (!dayFormatOk(inst, day)) return false;
     return true;
@@ -3283,6 +3331,7 @@ function generateSchedule(data, prior, perfScope = null) {
           (inst.roomType === "любая" || room.typeId === inst.roomType)) &&
         (!inst.requiresComputer || room.hasComputers) &&
         (!inst.requiresArt || room.isArtRoom) &&
+        (!inst.requiresChalkboard || room.hasChalkboard) &&
         !busyRoom.has(`${slotKey(a.day, a.period)}|r|${a.roomId}`) && (!a.extraRoomId || !busyRoom.has(`${slotKey(a.day, a.period)}|r|${a.extraRoomId}`));
       if (!roomOk) { lockedIds.add(instId); continue; }
       assign(instId, a.day, a.period, a.roomId, a.extraRoomId || null, a.half ?? null);
@@ -4190,6 +4239,28 @@ function generateSchedule(data, prior, perfScope = null) {
       },
     });
   };
+  // Place ordered blocks chronologically before the ordinary scarcity queue.
+  // This avoids a later teacher taking an early slot and starving all earlier stages.
+  const orderedStages=instances.filter(i=>inWeekScope(i)&&sequenceLoadMap.get(String(i.loadId||""))?.sequenceId&&!assignment[i.instId]&&!lockedIds.has(i.instId)&&!i.forceUnplaced).sort((a,b)=>{
+    const x=sequenceLoadMap.get(String(a.loadId)),y=sequenceLoadMap.get(String(b.loadId));
+    return String(x.sequenceId).localeCompare(String(y.sequenceId))||Number(x.sequenceOrder)-Number(y.sequenceOrder)||Math.min(...weeksOf(a))-Math.min(...weeksOf(b))||String(a.instId).localeCompare(String(b.instId),"ru",{numeric:true});
+  });
+  for(const inst of orderedStages){
+    if(prePhaseExpired())break;
+    placedByGroup.add(inst.instId);
+    let placed=false;
+    outerSeq:for(const day of activeDays.slice().sort((a,b)=>a-b))for(let period=0;period<periodsPerDay;period++){
+      if(!dailyLoadLimitsOk(inst,day,period)||!dailyEdgePositionOk(inst,day,period))continue;
+      for(const half of inst.halfPair?[0,1]:[null]){
+        if(!slotFreeForOwners(inst,day,period,{},half))continue;
+        if(!inst.isVacancyTeacher&&isTeacherUnavailableForWeeks(teacherById[inst.teacherId],day,period,weeksOf(inst)))continue;
+        const room=freeRoomAt(inst,day,period,new Set(),half);if(inst.format!=="remote"&&!room)continue;
+        assign(inst.instId,day,period,room?.id||null,room?.extraRoomId||null,half);placed=true;break outerSeq;
+      }
+    }
+    if(!placed)preUnplaced.add(inst.instId);
+  }
+  if(orderedStages.length)emitPrePhaseProgress("sequence");
   for (const memberIds of coJobs) {
     if (prePhaseExpired()) { memberIds.forEach((id) => preUnplaced.add(id)); continue; }
     memberIds.forEach((id) => placedByGroup.add(id));
@@ -5094,7 +5165,7 @@ function generateSchedule(data, prior, perfScope = null) {
     const a = finalAssignment[inst.instId];
     if (!a || lockedIds.has(inst.instId) || inst.isVacancyTeacher) continue;
     const finalTeacher = teacherById[inst.teacherId];
-    if (isTeacherUnavailableForWeeks(finalTeacher, a.day, a.period, inst.weeks) && !isStaffTeacher(finalTeacher)) {
+    if ((inst.format!=="remote" && teacherInPersonBlocked(finalTeacher,a.day,a.period)) || (isTeacherUnavailableForWeeks(finalTeacher, a.day, a.period, inst.weeks) && !isStaffTeacher(finalTeacher))) {
       delete finalAssignment[inst.instId];
       finalUnplaced.add(inst.instId);
     }
@@ -5656,6 +5727,8 @@ function buildDiagnosticOccupancyIndex(instances, assignment) {
 
 function diagnosticFastCanPlace(data, assignment, index, inst, day, period, roomId) {
   const rooms = data.rooms || [], config = data.config || null;
+  if(inst.format!=="remote"&&teacherInPersonBlocked((data.teachers||[]).find(t=>t.id===inst.teacherId),day,period))return {ok:false,reason:"Только дистанционно"};
+  if(teachingSequenceConflict(new Map((data.loads||[]).map(l=>[String(l.id),l])),inst,day,period,weekNumbersForInstance(config,inst),assignment,index.byInst,i=>weekNumbersForInstance(config,i)))return {ok:false,reason:"Нарушен порядок этапов"};
   const overlaps = (other) => !!other && weeksOverlap(other, inst, config);
   const sameParticipantGroup = (other) => streamGroups(inst).some((gid) => belongsToGroup(other, gid) && participantSubgroupsOverlap(other, inst, gid));
   let selectedRoom = null;
@@ -5666,7 +5739,8 @@ function diagnosticFastCanPlace(data, assignment, index, inst, day, period, room
     if (!inst.dedicatedRoomId && inst.allowedRoomIds?.length && !inst.allowedRoomIds.some((rid)=>roomIdsEquivalent(rooms,rid,roomId))) return {ok:false,reason:'Аудитория не входит в список допустимых для занятия'};
     if (!inst.dedicatedRoomId && !inst.allowedRoomIds?.length && inst.roomType !== 'любая' && selectedRoom.typeId !== inst.roomType) return {ok:false,reason:'Нужна аудитория другого типа'};
     if (inst.requiresComputer && !selectedRoom.hasComputers) return {ok:false,reason:'Аудитория должна быть с компьютерами'};
-    if (inst.requiresArt && !selectedRoom.isArtRoom) return {ok:false,reason:'Нужен художественный кабинет'};
+    if(inst.requiresChalkboard && !selectedRoom.hasChalkboard)return {ok:false,reason:"Нужна меловая доска"};
+      if (inst.requiresArt && !selectedRoom.isArtRoom) return {ok:false,reason:'Нужен художественный кабинет'};
     if (inst.requiredRoomTypeId && selectedRoom.typeId !== inst.requiredRoomTypeId) return {ok:false,reason:'Дисциплина требует другой тип аудитории'};
     // v1599: вместимость — soft constraint; диагностическая проверка не блокирует слот.
   }

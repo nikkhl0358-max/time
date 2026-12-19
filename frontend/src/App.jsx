@@ -156,6 +156,37 @@ function isTeacherUnavailableForWeeks(teacher, day, period, weeks) {
   const list = Array.isArray(weeks) && weeks.length ? weeks : [null];
   return list.some((w) => isTeacherUnavailable(teacher, day, period, w));
 }
+// Ordered teaching blocks and format-specific availability.
+function teacherInPersonBlocked(teacher, day, period) {
+  return !!teacher && (!!teacher.remoteOnly || (teacher.inpersonUnavailable || []).includes(slotOf(day,period)));
+}
+function teachingSequenceConflict(loadById, inst, day, period, weeks, assignment, instanceById, weeksFor) {
+  const row=loadById.get(String(inst.loadId||""));
+  if(!row?.sequenceId) return false;
+  const rank=Number(row.sequenceOrder), proposed=(weeks||[]).map(w=>Number(w)*10000+Number(day)*100+Number(period));
+  if(!proposed.length) return false;
+  for(const [id,a] of Object.entries(assignment||{})){
+    if(String(id)===String(inst.instId)||!a) continue;
+    const other=instanceById.get(String(id)), peer=loadById.get(String(other?.loadId||""));
+    if(!peer || peer.sequenceId!==row.sequenceId || Number(peer.sequenceOrder)===rank) continue;
+    const times=(weeksFor(other,a)||[]).map(w=>Number(w)*10000+Number(a.day)*100+Number(a.period));
+    if(!times.length)continue;
+    if(Number(peer.sequenceOrder)<rank ? Math.max(...times)>=Math.min(...proposed) : Math.min(...times)<=Math.max(...proposed))return true;
+  }
+  return false;
+}
+function sequenceWeekError(rows, target, week, value) {
+  if(!target?.sequenceId || !(Number(value)>0))return "";
+  const others=rows.filter(l=>l.sequenceId===target.sequenceId && l.id!==target.id);
+  for(const l of others){
+    const ws=Object.keys(l.weeklyPairs||{}).filter(w=>Number(l.weeklyPairs[w])>0).map(Number);
+    if(ws.some(w=>Number(l.sequenceOrder)<Number(target.sequenceOrder)?w>week:w<week))return "Нарушена последовательность преподавателей: сначала предыдущий этап.";
+  }
+  const total=Object.entries(target.weeklyPairs||{}).reduce((a,[w,v])=>a+(Number(w)===Number(week)?0:Number(v)||0),0)+Number(value);
+  if(Number(target.sequenceHours)>0 && total*2>Number(target.sequenceHours))return "Превышен объём часов этого этапа.";
+  return "";
+}
+
 function isStaffTeacher(teacher) {
   return (teacher?.employmentType || "staff") === "staff";
 }
@@ -312,6 +343,7 @@ function splitTags(v) {
 function roomMeetsSubject(room, subject, requiredCapacity=0) {
   if (!room) return { ok:false, reason:"Аудитория не найдена" };
   if (subject?.requiresComputerRoom && !room.hasComputers) return { ok:false, reason:"нужна аудитория с компьютерами" };
+  if(subject?.requiresChalkboard && !room.hasChalkboard)return {ok:false,reason:"Нужна меловая доска"};
   if (subject?.requiresArtRoom && !room.isArtRoom) return { ok:false, reason:"нужен художественный кабинет" };
   if (subject?.requiredRoomTypeId && room.typeId !== subject.requiredRoomTypeId) return { ok:false, reason:"не подходит тип аудитории" };
   // v1599: вместимость — мягкое предпочтение, а не запрет.
@@ -1413,7 +1445,7 @@ function buildSeed() {
 
 function isPracticalLessonTypeName(name) {
   const n = String(name || "").trim().toLowerCase();
-  return n === "пр" || n.startsWith("пр ") || n.startsWith("пр.") || n.startsWith("практич");
+  return n === "пр" || n === "практика" || n.startsWith("пр ") || n.startsWith("пр.") || n.startsWith("практич");
 }
 function isLectureLessonTypeName(name) {
   const n = String(name || "").trim().toLowerCase();
@@ -1788,6 +1820,13 @@ function canPlace(assignment, instances, rooms, instId, day, period, roomId, ext
   const assignmentEntries = Object.entries(assignment || {});
   const inst = instanceById.get(String(instId));
   if (!inst) return { ok: false, reason: "Занятие не найдено" };
+  if(dataContext){
+    const teacher=(dataContext.teachers||[]).find(t=>t.id===inst.teacherId);
+    if(inst.format!=="remote"&&teacherInPersonBlocked(teacher,day,period))return {ok:false,reason:"Преподаватель может вести эту пару только дистанционно"};
+    const row=(dataContext.loads||[]).find(l=>l.id===inst.loadId);
+    if(row?.sequenceId && teachingSequenceConflict(loadByIdIndex(dataContext),inst,day,period,weekNumbersForInstance(dataContext.config,inst),assignment,instanceById,i=>weekNumbersForInstance(dataContext.config,i)))return {ok:false,reason:"Нарушен порядок преподавателей в последовательной нагрузке"};
+    if(inst.format!=="remote"&&(dataContext.subjects||[]).find(x=>x.id===inst.subjectId)?.requiresChalkboard&&[roomId,extraRoomId].filter(Boolean).some(id=>!rooms.find(r=>r.id===id)?.hasChalkboard))return {ok:false,reason:"Нужна аудитория с меловой доской"};
+  }
 
   const proposedAssignment = { ...(assignment?.[instId] || {}), day:Number(day), period:Number(period), half:proposedHalf ?? assignment?.[instId]?.half ?? null };
   const proposedVisibleWeeks = dataContext ? visibleWeeksForAssignedOccurrence(dataContext, inst, proposedAssignment) : null;
@@ -1842,6 +1881,7 @@ function canPlace(assignment, instances, rooms, instId, day, period, roomId, ext
       if (!inst.dedicatedRoomId && inst.allowedRoomIds && inst.allowedRoomIds.length > 0 && !inst.allowedRoomIds.some((rid) => roomIdsEquivalent(rooms, rid, selectedRoom.id))) return {ok:false,reason:"Одна из аудиторий не входит в список допустимых для занятия"};
       if (!inst.dedicatedRoomId && (!inst.allowedRoomIds || inst.allowedRoomIds.length === 0) && inst.roomType !== "любая" && selectedRoom.typeId !== inst.roomType) return {ok:false,reason:"Нужна аудитория другого типа"};
       if (inst.requiresComputer && !selectedRoom.hasComputers) return {ok:false,reason:"Все назначенные аудитории должны быть с компьютерами"};
+      if(inst.requiresChalkboard && !selectedRoom.hasChalkboard)return {ok:false,reason:"Нужна меловая доска"};
       if (inst.requiresArt && !selectedRoom.isArtRoom) return {ok:false,reason:"Все назначенные аудитории должны быть художественными кабинетами"};
       if (inst.requiredRoomTypeId && selectedRoom.typeId !== inst.requiredRoomTypeId) return {ok:false,reason:"Дисциплина требует другой тип аудитории"};
     }
@@ -2964,6 +3004,10 @@ function generateSchedule(data, prior, perfScope = null) {
   // расписания сразу после редактирования, не только после полного пересчёта.
   // В служебном режиме возвращаем только канонический набор экземпляров,
   // не запуская тяжёлую авторасстановку.
+  const sequenceLoadMap=new Map(loads.map(l=>[String(l.id),l]));
+  for(const i of instances)if(!i.isScheduleEvent){
+    i.requiresChalkboard=!!subjectById[i.subjectId]?.requiresChalkboard;
+  }
   if (perfScope?.instancesOnly) {
     return { assignment: {}, unplaced: instances.map((i) => i.instId), stats: emptyStats(), instances, locked: [] };
   }
@@ -2974,6 +3018,7 @@ function generateSchedule(data, prior, perfScope = null) {
 
   const shuffledRooms = [...rooms].sort(() => Math.random() - 0.5);
   const byInst = Object.fromEntries(instances.map((i) => [i.instId, i]));
+  const sequenceInstanceMap=new Map(instances.map(i=>[String(i.instId),i]));
   const instIdSet = new Set(instances.map((i) => i.instId));
 
   const busyGroupOccupants = new Map(); // `${sk}|${groupId}` -> Set(instId)
@@ -3065,6 +3110,7 @@ function generateSchedule(data, prior, perfScope = null) {
     // разрешены только для ручного размещения. Автогенератор никогда не должен
     // выбирать их — даже если такая аудитория указана как закреплённая/допустимая.
     opts = opts.filter((r) => !r.isExternal);
+    if(inst.requiresChalkboard || subjectById[inst.subjectId]?.requiresChalkboard)opts=opts.filter(r=>r.hasChalkboard);
     if (inst.requiredRoomTypeId) opts = opts.filter((r)=>r.typeId===inst.requiredRoomTypeId);
     if (inst.requiredEquipment) opts = opts.filter((r)=>splitTags(inst.requiredEquipment).every((x)=>new Set(splitTags(r.equipment)).has(x)));
     if (!inst.twoRooms) opts = opts.filter((r) => roomFitsCapacity(r, {...inst, requiredCapacity:Math.max(Number(inst.requiredCapacity)||0, Number(inst.minRoomCapacity)||0)}));
@@ -3274,6 +3320,8 @@ function generateSchedule(data, prior, perfScope = null) {
     // последний резерв, если иначе нагрузка останется неразмещённой. Для
     // совместителей/ГПХ недоступность остаётся абсолютным запретом.
     const slotTeacher = teacherById[inst.teacherId];
+    if(inst.format!=="remote"&&teacherInPersonBlocked(slotTeacher,day,period))return false;
+    if(sequenceLoadMap.get(String(inst.loadId||""))?.sequenceId&&teachingSequenceConflict(sequenceLoadMap,inst,day,period,weeksOf(inst),assignment,sequenceInstanceMap,weeksOf))return false;
     if (!allowUnavailableTeacher && !inst.isVacancyTeacher && isTeacherUnavailableForWeeks(slotTeacher, day, period, inst.weeks) && !isStaffTeacher(slotTeacher)) return false;
     if (!dayFormatOk(inst, day)) return false;
     return true;
@@ -3313,6 +3361,7 @@ function generateSchedule(data, prior, perfScope = null) {
           (inst.roomType === "любая" || room.typeId === inst.roomType)) &&
         (!inst.requiresComputer || room.hasComputers) &&
         (!inst.requiresArt || room.isArtRoom) &&
+        (!inst.requiresChalkboard || room.hasChalkboard) &&
         !busyRoom.has(`${slotKey(a.day, a.period)}|r|${a.roomId}`) && (!a.extraRoomId || !busyRoom.has(`${slotKey(a.day, a.period)}|r|${a.extraRoomId}`));
       if (!roomOk) { lockedIds.add(instId); continue; }
       assign(instId, a.day, a.period, a.roomId, a.extraRoomId || null, a.half ?? null);
@@ -4220,6 +4269,28 @@ function generateSchedule(data, prior, perfScope = null) {
       },
     });
   };
+  // Place ordered blocks chronologically before the ordinary scarcity queue.
+  // This avoids a later teacher taking an early slot and starving all earlier stages.
+  const orderedStages=instances.filter(i=>inWeekScope(i)&&sequenceLoadMap.get(String(i.loadId||""))?.sequenceId&&!assignment[i.instId]&&!lockedIds.has(i.instId)&&!i.forceUnplaced).sort((a,b)=>{
+    const x=sequenceLoadMap.get(String(a.loadId)),y=sequenceLoadMap.get(String(b.loadId));
+    return String(x.sequenceId).localeCompare(String(y.sequenceId))||Number(x.sequenceOrder)-Number(y.sequenceOrder)||Math.min(...weeksOf(a))-Math.min(...weeksOf(b))||String(a.instId).localeCompare(String(b.instId),"ru",{numeric:true});
+  });
+  for(const inst of orderedStages){
+    if(prePhaseExpired())break;
+    placedByGroup.add(inst.instId);
+    let placed=false;
+    outerSeq:for(const day of activeDays.slice().sort((a,b)=>a-b))for(let period=0;period<periodsPerDay;period++){
+      if(!dailyLoadLimitsOk(inst,day,period)||!dailyEdgePositionOk(inst,day,period))continue;
+      for(const half of inst.halfPair?[0,1]:[null]){
+        if(!slotFreeForOwners(inst,day,period,{},half))continue;
+        if(!inst.isVacancyTeacher&&isTeacherUnavailableForWeeks(teacherById[inst.teacherId],day,period,weeksOf(inst)))continue;
+        const room=freeRoomAt(inst,day,period,new Set(),half);if(inst.format!=="remote"&&!room)continue;
+        assign(inst.instId,day,period,room?.id||null,room?.extraRoomId||null,half);placed=true;break outerSeq;
+      }
+    }
+    if(!placed)preUnplaced.add(inst.instId);
+  }
+  if(orderedStages.length)emitPrePhaseProgress("sequence");
   for (const memberIds of coJobs) {
     if (prePhaseExpired()) { memberIds.forEach((id) => preUnplaced.add(id)); continue; }
     memberIds.forEach((id) => placedByGroup.add(id));
@@ -5124,7 +5195,7 @@ function generateSchedule(data, prior, perfScope = null) {
     const a = finalAssignment[inst.instId];
     if (!a || lockedIds.has(inst.instId) || inst.isVacancyTeacher) continue;
     const finalTeacher = teacherById[inst.teacherId];
-    if (isTeacherUnavailableForWeeks(finalTeacher, a.day, a.period, inst.weeks) && !isStaffTeacher(finalTeacher)) {
+    if ((inst.format!=="remote" && teacherInPersonBlocked(finalTeacher,a.day,a.period)) || (isTeacherUnavailableForWeeks(finalTeacher, a.day, a.period, inst.weeks) && !isStaffTeacher(finalTeacher))) {
       delete finalAssignment[inst.instId];
       finalUnplaced.add(inst.instId);
     }
@@ -6263,7 +6334,7 @@ function syncScheduleInstancesToGraph(data, nextLoads, options = {}) {
           preferredRoomIds: teacher.preferredRoomIds || [],
           twoRooms: !!load.twoRooms,
           requiresComputer: !!subject.requiresComputerRoom,
-          requiresArt: !!subject.requiresArtRoom,
+          requiresArt: !!subject.requiresArtRoom, requiresChalkboard:!!subject.requiresChalkboard,
           requiredRoomTypeId: subject.requiredRoomTypeId || "",
           dedicatedRoomId: teacher.dedicatedRoomId || "",
           pairing: "none",
@@ -6551,7 +6622,7 @@ function SearchableSelect({ value, onChange, options, placeholder }) {
 }
 
 
-function MultiFilterSelect({ label, options, values, onChange, searchable = true, compact = false }) {
+function MultiFilterSelect({ label, options, values, onChange, searchable = true, compact = false, emptyLabel = "" }) {
   const [query, setQuery] = useState("");
   const selected = new Set(values || []);
   const normalized = String(query || "").trim().toLowerCase();
@@ -6564,7 +6635,7 @@ function MultiFilterSelect({ label, options, values, onChange, searchable = true
   };
   const selectedLabels = options.filter((o) => selected.has(o.value)).map((o) => o.label);
   const shortText = selectedLabels.length === 0
-    ? `Все ${label.toLowerCase()}`
+    ? (emptyLabel || `Все ${label.toLowerCase()}`)
     : selectedLabels.length === 1
       ? selectedLabels[0]
       : `${selectedLabels.length} выбрано`;
@@ -6724,6 +6795,8 @@ function TeachersTable({ teachers, setTeachers, depOptions, employmentTypes, set
         const dedicatedRoomName = pickField(row, ["закреплённая аудитория", "закрепленная аудитория", "аудитория", "room"]);
         const preferredRoomsRaw = pickField(row, ["предпочитаемые аудитории", "предпочтительные аудитории", "предпочитаемые кабинеты", "preferred rooms"]);
         const unavailableRaw = pickField(row, ["недоступность", "ограничения", "unavailable"]);
+        const remoteOnly=boolFromCell(pickField(row,["только до","только дистанционно"]));
+        const inpersonUnavailable=String(pickField(row,["очно недоступен","нельзя очно"])||"").split(/[;,]+/).map(x=>x.trim()).filter(Boolean);
         let departmentId = "";
         if (depName) {
           const found = findOrCreateByName(depList, depName);
@@ -6739,7 +6812,7 @@ function TeachersTable({ teachers, setTeachers, depOptions, employmentTypes, set
         const unavailable = String(unavailableRaw || "").split(/[;,]+/).map((x) => x.trim()).filter(Boolean);
         const preferredRoomIds = String(preferredRoomsRaw || "").split(/[;,]+/).map((x) => x.trim()).filter(Boolean).map((name) => rooms.find((r) => r.name.trim().toLowerCase() === name.toLowerCase())?.id).filter(Boolean);
         const isVacancy = /^(да|yes|true|1)$/i.test(String(vacancyRaw || "").trim());
-        return { id: uid(), name: name || "", departmentId, unavailable, dedicatedRoomId: dedicatedRoom?.id || "", preferredRoomIds, isVacancy, profile, employmentType: employment?.id || employmentTypes[0]?.id || "" };
+        return { id: uid(), name: name || "", departmentId, unavailable, remoteOnly, inpersonUnavailable, dedicatedRoomId: dedicatedRoom?.id || "", preferredRoomIds, isVacancy, profile, employmentType: employment?.id || employmentTypes[0]?.id || "" };
       }).filter((t) => t.name);
       if (depList.length !== departments.length) setDepartments(depList);
       setEmploymentTypes(employmentTypes);
@@ -6753,7 +6826,7 @@ function TeachersTable({ teachers, setTeachers, depOptions, employmentTypes, set
   const exportTeachers = () => downloadRowsXlsx(
     "prepodavateli.xlsx",
     "Преподаватели",
-    ["ФИО", "ЦК", "Профилизация", "Тип занятости", "Вакансия", "Закреплённая аудитория", "Предпочитаемые аудитории", "Недоступность"],
+    ["ФИО", "ЦК", "Профилизация", "Тип занятости", "Вакансия", "Закреплённая аудитория", "Предпочитаемые аудитории", "Недоступность", "Только ДО", "Очно недоступен"],
     teachers.map((t) => [
       t.name || "",
       departments.find((d) => d.id === t.departmentId)?.name || "",
@@ -6763,6 +6836,8 @@ function TeachersTable({ teachers, setTeachers, depOptions, employmentTypes, set
       rooms.find((r) => r.id === t.dedicatedRoomId)?.name || "",
       (t.preferredRoomIds || []).map((id) => rooms.find((r) => r.id === id)?.name).filter(Boolean).join("; "),
       (t.unavailable || []).join("; "),
+      t.remoteOnly?"да":"",
+      (t.inpersonUnavailable||[]).join("; "),
     ])
   );
 
@@ -6953,7 +7028,7 @@ function TeachersTable({ teachers, setTeachers, depOptions, employmentTypes, set
         <input ref={fileRef} type="file" accept=".csv,.xlsx,.xls" style={{ display: "none" }}
           onChange={(e) => { handleImportFile(e.target.files[0]); e.target.value = ""; }} />
         <button className="btn ghost sm"
-          onClick={() => downloadTemplate("shablon_prepodavateli.xlsx", ["ФИО", "ЦК", "Профилизация", "Тип занятости", "Вакансия", "Закреплённая аудитория", "Предпочитаемые аудитории", "Недоступность"], [["Иванова А.П.", "ЦК рекламы и дизайна", "Рекламная фотография", "штатный", "нет", "", "301; 415", "0-0; 0-1"]])}>
+          onClick={() => downloadTemplate("shablon_prepodavateli.xlsx", ["ФИО", "ЦК", "Профилизация", "Тип занятости", "Вакансия", "Закреплённая аудитория", "Предпочитаемые аудитории", "Недоступность", "Только ДО", "Очно недоступен"], [["Иванова А.П.", "ЦК рекламы и дизайна", "Рекламная фотография", "штатный", "нет", "", "301; 415", "0-0; 0-1", "нет", "1_2"]])}>
           Скачать шаблон
         </button>
         <button className="btn ghost sm" onClick={() => fileRef.current?.click()}
@@ -7030,6 +7105,9 @@ function TeachersTable({ teachers, setTeachers, depOptions, employmentTypes, set
 
       {editingTeacher && (
         <Modal title={`Ограничения по времени — ${editingTeacher.name || "без имени"}`} onClose={() => setEditing(null)}>
+          <label className="availability-parity-toggle"><input type="checkbox" checked={!!editingTeacher.remoteOnly} onChange={e=>update(editingTeacher.id,"remoteOnly",e.target.checked)}/><span><b>Только дистанционно</b><small>Очные занятия запрещены на всех неделях.</small></span></label>
+          {!editingTeacher.remoteOnly && <details style={{marginBottom:14}}><summary>Отдельные пары: можно ДО, нельзя очно</summary><AvailabilityGrid teacher={{unavailable:editingTeacher.inpersonUnavailable||[]}} config={config} parity="all" onToggle={(day,period)=>{const key=slotOf(day,period), old=editingTeacher.inpersonUnavailable||[];update(editingTeacher.id,"inpersonUnavailable",old.includes(key)?old.filter(x=>x!==key):[...old,key]);}}/></details>}
+
           <label className="availability-parity-toggle">
             <input type="checkbox" checked={!!editingTeacher.availabilityByParity} onChange={(e) => setParityAvailability(editingTeacher.id, e.target.checked)} />
             <span><b>Разные пожелания на чётных и нечётных неделях</b><small>При включении текущая общая таблица автоматически копируется в оба варианта.</small></span>
@@ -7477,6 +7555,7 @@ const LIST_SUBTABS = [
   { key: "teachers", label: "Преподаватели", icon: GraduationCap },
   { key: "rooms", label: "Аудитории", icon: MapPin },
   { key: "subjects", label: "Дисциплины", icon: BookOpen },
+  { key: "streamTemplates", label: "Потоки", icon: Layers },
 ];
 
 
@@ -7484,22 +7563,22 @@ function RoomsTable({ data, set }) {
   const rooms=data.rooms, setRooms=set("rooms");
   const fileRef=useRef(null); const [msg,setMsg]=useState(""); const [search,setSearch]=useState("");
   const update=(id,key,val)=>setRooms(rooms.map((r)=>r.id===id?{...r,[key]:val}:r));
-  const add=()=>setRooms([...rooms,{id:uid(),name:"",typeId:"",sizeId:"",capacity:0,hasComputers:false,hasProjector:false,isArtRoom:false,isExternal:false,equipment:""}]);
+  const add=()=>setRooms([...rooms,{id:uid(),name:"",typeId:"",sizeId:"",capacity:0,hasComputers:false,hasProjector:false,hasChalkboard:false,isArtRoom:false,isExternal:false,equipment:""}]);
   const remove=(id)=>setRooms(rooms.filter((r)=>r.id!==id));
-  const importFile=async(file)=>{if(!file)return;try{const rows=await parseSpreadsheetFile(file);const added=rows.map(row=>{const name=pickField(row,["аудитор","кабинет","name"]);const type=findByName(data.roomTypes,pickField(row,["тип"]));const size=findByName(data.roomSizes,pickField(row,["размер"]));return{id:uid(),name,typeId:type?.id||"",sizeId:size?.id||"",capacity:Number(pickField(row,["мест","вмест"] ))||0,hasComputers:boolFromCell(pickField(row,["компьют"])),hasProjector:boolFromCell(pickField(row,["проектор"])),isArtRoom:boolFromCell(pickField(row,["художеств"])),isExternal:boolFromCell(pickField(row,["внешн","площадка"])),equipment:pickField(row,["оборуд"])};}).filter(r=>r.name);setRooms([...rooms,...added]);setMsg(`Импортировано аудиторий: ${added.length}`);}catch(e){setMsg("Не удалось прочитать Excel/CSV");}};
-  const exportRows=()=>downloadRowsXlsx("auditorii.xlsx","Аудитории",["Аудитория","Тип","Размер","Мест","Компьютеры","Проектор","Художественный кабинет","Вознесенский пр., 44","Оборудование"],rooms.map(r=>[r.name,data.roomTypes.find(x=>x.id===r.typeId)?.name||"",data.roomSizes.find(x=>x.id===r.sizeId)?.name||"",r.capacity||"",r.hasComputers?"да":"",r.hasProjector?"да":"",r.isArtRoom?"да":"",r.isExternal?"да":"",r.equipment||""]));
+  const importFile=async(file)=>{if(!file)return;try{const rows=await parseSpreadsheetFile(file);const added=rows.map(row=>{const name=pickField(row,["аудитор","кабинет","name"]);const type=findByName(data.roomTypes,pickField(row,["тип"]));const size=findByName(data.roomSizes,pickField(row,["размер"]));return{id:uid(),name,typeId:type?.id||"",sizeId:size?.id||"",capacity:Number(pickField(row,["мест","вмест"] ))||0,hasComputers:boolFromCell(pickField(row,["компьют"])),hasProjector:boolFromCell(pickField(row,["проектор"])),hasChalkboard:boolFromCell(pickField(row,["меловая доска","мелов"])),isArtRoom:boolFromCell(pickField(row,["художеств"])),isExternal:boolFromCell(pickField(row,["внешн","площадка"])),equipment:pickField(row,["оборуд"])};}).filter(r=>r.name);setRooms([...rooms,...added]);setMsg(`Импортировано аудиторий: ${added.length}`);}catch(e){setMsg("Не удалось прочитать Excel/CSV");}};
+  const exportRows=()=>downloadRowsXlsx("auditorii.xlsx","Аудитории",["Аудитория","Тип","Размер","Мест","Компьютеры","Проектор","Меловая доска","Художественный кабинет","Вознесенский пр., 44","Оборудование"],rooms.map(r=>[r.name,data.roomTypes.find(x=>x.id===r.typeId)?.name||"",data.roomSizes.find(x=>x.id===r.sizeId)?.name||"",r.capacity||"",r.hasComputers?"да":"",r.hasProjector?"да":"",r.hasChalkboard?"да":"",r.isArtRoom?"да":"",r.isExternal?"да":"",r.equipment||""]));
   const filtered=rooms.filter(r=>!search||r.name.toLowerCase().includes(search.toLowerCase()));
-  return <div className="table-wrap"><div className="lists-toolbar"><input className="lists-search" placeholder="Поиск аудитории…" value={search} onChange={e=>setSearch(e.target.value)}/><span className="lists-count">{filtered.length} из {rooms.length}</span><input ref={fileRef} type="file" accept=".csv,.xlsx,.xls" style={{display:"none"}} onChange={e=>{importFile(e.target.files[0]);e.target.value=""}}/><button className="btn ghost sm" onClick={()=>downloadTemplate("shablon_auditorii.xlsx",["Аудитория","Тип","Размер","Мест","Компьютеры","Проектор","Художественный кабинет","Вознесенский пр., 44","Оборудование"],[["301","обычная","средняя (до 30 мест)",30,"нет","да","нет","нет",""]])}>Скачать шаблон</button><button className="btn ghost sm" onClick={()=>fileRef.current?.click()}>Импорт Excel</button><button className="btn ghost sm" onClick={exportRows}><Download size={14}/> Выгрузить Excel</button></div>{msg&&<div className="import-msg">{msg}</div>}<table><thead><tr><th>Аудитория</th><th>Тип</th><th>Размер</th><th>Мест</th><th>Компьютеры</th><th>Проектор</th><th>Худ. кабинет</th><th>Вознесенский пр., 44</th><th>Оборудование</th><th/></tr></thead><tbody>{filtered.map(r=><tr key={r.id}><td><input value={r.name} onChange={e=>update(r.id,"name",e.target.value)}/></td><td><select value={r.typeId||""} onChange={e=>update(r.id,"typeId",e.target.value)}><option value="">—</option>{data.roomTypes.map(x=><option key={x.id} value={x.id}>{x.name}</option>)}</select></td><td><select value={r.sizeId||""} onChange={e=>update(r.id,"sizeId",e.target.value)}><option value="">—</option>{data.roomSizes.map(x=><option key={x.id} value={x.id}>{x.name}</option>)}</select></td><td><input type="number" min={0} value={r.capacity||0} onChange={e=>update(r.id,"capacity",Number(e.target.value))}/></td><td><input type="checkbox" checked={!!r.hasComputers} onChange={e=>update(r.id,"hasComputers",e.target.checked)}/></td><td><input type="checkbox" checked={!!r.hasProjector} onChange={e=>update(r.id,"hasProjector",e.target.checked)}/></td><td><input type="checkbox" checked={!!r.isArtRoom} onChange={e=>update(r.id,"isArtRoom",e.target.checked)}/></td><td><input type="checkbox" checked={!!r.isExternal} onChange={e=>update(r.id,"isExternal",e.target.checked)}/></td><td><input value={r.equipment||""} onChange={e=>update(r.id,"equipment",e.target.value)}/></td><td><button className="icon-btn danger" onClick={()=>remove(r.id)}><Trash2 size={15}/></button></td></tr>)}{!filtered.length&&<tr><td colSpan={10} className="empty-row">Аудиторий пока нет</td></tr>}</tbody></table><button className="btn ghost" onClick={add}><Plus size={15}/> Добавить аудиторию</button></div>;
+  return <div className="table-wrap"><div className="lists-toolbar"><input className="lists-search" placeholder="Поиск аудитории…" value={search} onChange={e=>setSearch(e.target.value)}/><span className="lists-count">{filtered.length} из {rooms.length}</span><input ref={fileRef} type="file" accept=".csv,.xlsx,.xls" style={{display:"none"}} onChange={e=>{importFile(e.target.files[0]);e.target.value=""}}/><button className="btn ghost sm" onClick={()=>downloadTemplate("shablon_auditorii.xlsx",["Аудитория","Тип","Размер","Мест","Компьютеры","Проектор","Меловая доска","Художественный кабинет","Вознесенский пр., 44","Оборудование"],[["301","обычная","средняя (до 30 мест)",30,"нет","да","да","нет","нет",""]])}>Скачать шаблон</button><button className="btn ghost sm" onClick={()=>fileRef.current?.click()}>Импорт Excel</button><button className="btn ghost sm" onClick={exportRows}><Download size={14}/> Выгрузить Excel</button></div>{msg&&<div className="import-msg">{msg}</div>}<table><thead><tr><th>Аудитория</th><th>Тип</th><th>Размер</th><th>Мест</th><th>Компьютеры</th><th>Проектор</th><th>Меловая доска</th><th>Худ. кабинет</th><th>Вознесенский пр., 44</th><th>Оборудование</th><th/></tr></thead><tbody>{filtered.map(r=><tr key={r.id}><td><input value={r.name} onChange={e=>update(r.id,"name",e.target.value)}/></td><td><select value={r.typeId||""} onChange={e=>update(r.id,"typeId",e.target.value)}><option value="">—</option>{data.roomTypes.map(x=><option key={x.id} value={x.id}>{x.name}</option>)}</select></td><td><select value={r.sizeId||""} onChange={e=>update(r.id,"sizeId",e.target.value)}><option value="">—</option>{data.roomSizes.map(x=><option key={x.id} value={x.id}>{x.name}</option>)}</select></td><td><input type="number" min={0} value={r.capacity||0} onChange={e=>update(r.id,"capacity",Number(e.target.value))}/></td><td><input type="checkbox" checked={!!r.hasComputers} onChange={e=>update(r.id,"hasComputers",e.target.checked)}/></td><td><input type="checkbox" checked={!!r.hasProjector} onChange={e=>update(r.id,"hasProjector",e.target.checked)}/></td><td><input type="checkbox" checked={!!r.hasChalkboard} onChange={e=>update(r.id,"hasChalkboard",e.target.checked)}/></td><td><input type="checkbox" checked={!!r.isArtRoom} onChange={e=>update(r.id,"isArtRoom",e.target.checked)}/></td><td><input type="checkbox" checked={!!r.isExternal} onChange={e=>update(r.id,"isExternal",e.target.checked)}/></td><td><input value={r.equipment||""} onChange={e=>update(r.id,"equipment",e.target.value)}/></td><td><button className="icon-btn danger" onClick={()=>remove(r.id)}><Trash2 size={15}/></button></td></tr>)}{!filtered.length&&<tr><td colSpan={11} className="empty-row">Аудиторий пока нет</td></tr>}</tbody></table><button className="btn ghost" onClick={add}><Plus size={15}/> Добавить аудиторию</button></div>;
 }
 
 function SubjectsTable({ data, set }) {
   const items=data.subjects, setItems=set("subjects"); const fileRef=useRef(null); const [msg,setMsg]=useState(""); const [search,setSearch]=useState("");
   const update=(id,key,val)=>setItems(items.map(x=>x.id===id?{...x,[key]:val}:x)); const remove=id=>setItems(items.filter(x=>x.id!==id));
-  const add=()=>setItems([...items,{id:uid(),name:"",departmentId:"",requiresComputerRoom:false,requiresArtRoom:false,requiredRoomTypeId:""}]);
-  const importFile=async(file)=>{if(!file)return;try{const rows=await parseSpreadsheetFile(file);const added=rows.map(row=>{const name=pickField(row,["дисциплин","предмет","name"]);const dep=findByName(data.departments,pickField(row,["цк","кафедр"]));const rt=findByName(data.roomTypes,pickField(row,["тип аудит"]));return{id:uid(),name,departmentId:dep?.id||"",requiresComputerRoom:boolFromCell(pickField(row,["компьют"])),requiresArtRoom:boolFromCell(pickField(row,["художеств"])),requiredRoomTypeId:rt?.id||""};}).filter(x=>x.name);setItems([...items,...added]);setMsg(`Импортировано дисциплин: ${added.length}`);}catch(e){setMsg("Не удалось прочитать Excel/CSV");}};
-  const exportRows=()=>downloadRowsXlsx("discipliny.xlsx","Дисциплины",["Дисциплина","ЦК","Компьютерная аудитория","Художественный кабинет","Обязательный тип аудитории"],items.map(x=>[x.name,data.departments.find(d=>d.id===x.departmentId)?.name||"",x.requiresComputerRoom?"да":"",x.requiresArtRoom?"да":"",data.roomTypes.find(r=>r.id===x.requiredRoomTypeId)?.name||""]));
+  const add=()=>setItems([...items,{id:uid(),name:"",departmentId:"",requiresComputerRoom:false,requiresArtRoom:false,requiresChalkboard:false,requiredRoomTypeId:""}]);
+  const importFile=async(file)=>{if(!file)return;try{const rows=await parseSpreadsheetFile(file);const added=rows.map(row=>{const name=pickField(row,["дисциплин","предмет","name"]);const dep=findByName(data.departments,pickField(row,["цк","кафедр"]));const rt=findByName(data.roomTypes,pickField(row,["тип аудит"]));return{id:uid(),name,departmentId:dep?.id||"",requiresComputerRoom:boolFromCell(pickField(row,["компьют"])),requiresArtRoom:boolFromCell(pickField(row,["художеств"])),requiresChalkboard:boolFromCell(pickField(row,["меловая доска","мелов"])),requiredRoomTypeId:rt?.id||""};}).filter(x=>x.name);setItems([...items,...added]);setMsg(`Импортировано дисциплин: ${added.length}`);}catch(e){setMsg("Не удалось прочитать Excel/CSV");}};
+  const exportRows=()=>downloadRowsXlsx("discipliny.xlsx","Дисциплины",["Дисциплина","ЦК","Компьютерная аудитория","Художественный кабинет","Меловая доска","Обязательный тип аудитории"],items.map(x=>[x.name,data.departments.find(d=>d.id===x.departmentId)?.name||"",x.requiresComputerRoom?"да":"",x.requiresArtRoom?"да":"",x.requiresChalkboard?"да":"",data.roomTypes.find(r=>r.id===x.requiredRoomTypeId)?.name||""]));
   const filtered=items.filter(x=>!search||x.name.toLowerCase().includes(search.toLowerCase()));
-  return <div className="table-wrap"><div className="lists-toolbar"><input className="lists-search" placeholder="Поиск дисциплины…" value={search} onChange={e=>setSearch(e.target.value)}/><span className="lists-count">{filtered.length} из {items.length}</span><input ref={fileRef} type="file" accept=".csv,.xlsx,.xls" style={{display:"none"}} onChange={e=>{importFile(e.target.files[0]);e.target.value=""}}/><button className="btn ghost sm" onClick={()=>downloadTemplate("shablon_discipliny.xlsx",["Дисциплина","ЦК","Компьютерная аудитория","Художественный кабинет","Обязательный тип аудитории"],[["Рекламная фотография","ЦК рекламы и дизайна","нет","да",""]])}>Скачать шаблон</button><button className="btn ghost sm" onClick={()=>fileRef.current?.click()}>Импорт Excel</button><button className="btn ghost sm" onClick={exportRows}><Download size={14}/> Выгрузить Excel</button></div>{msg&&<div className="import-msg">{msg}</div>}<table className="resizable-cols"><thead><tr><th>Дисциплина</th><th>ЦК</th><th>Компьютерная аудитория</th><th>Художественный кабинет</th><th>Обязательный тип аудитории</th><th/></tr></thead><tbody>{filtered.map(x=><tr key={x.id}><td><input value={x.name} onChange={e=>update(x.id,"name",e.target.value)}/></td><td><select value={x.departmentId||""} onChange={e=>update(x.id,"departmentId",e.target.value)}><option value="">—</option>{data.departments.map(d=><option key={d.id} value={d.id}>{d.name}</option>)}</select></td><td><input type="checkbox" checked={!!x.requiresComputerRoom} onChange={e=>update(x.id,"requiresComputerRoom",e.target.checked)}/></td><td><input type="checkbox" checked={!!x.requiresArtRoom} onChange={e=>update(x.id,"requiresArtRoom",e.target.checked)}/></td><td><select value={x.requiredRoomTypeId||""} onChange={e=>update(x.id,"requiredRoomTypeId",e.target.value)}><option value="">—</option>{data.roomTypes.map(r=><option key={r.id} value={r.id}>{r.name}</option>)}</select></td><td><button className="icon-btn danger" onClick={()=>remove(x.id)}><Trash2 size={15}/></button></td></tr>)}{!filtered.length&&<tr><td colSpan={6} className="empty-row">Дисциплин пока нет</td></tr>}</tbody></table><div className="avail-hint">Ширину столбцов можно менять мышью за правый край заголовка.</div><button className="btn ghost" onClick={add}><Plus size={15}/> Добавить дисциплину</button></div>;
+  return <div className="table-wrap"><div className="lists-toolbar"><input className="lists-search" placeholder="Поиск дисциплины…" value={search} onChange={e=>setSearch(e.target.value)}/><span className="lists-count">{filtered.length} из {items.length}</span><input ref={fileRef} type="file" accept=".csv,.xlsx,.xls" style={{display:"none"}} onChange={e=>{importFile(e.target.files[0]);e.target.value=""}}/><button className="btn ghost sm" onClick={()=>downloadTemplate("shablon_discipliny.xlsx",["Дисциплина","ЦК","Компьютерная аудитория","Художественный кабинет","Меловая доска","Обязательный тип аудитории"],[["Рекламная фотография","ЦК рекламы и дизайна","нет","да","нет",""]])}>Скачать шаблон</button><button className="btn ghost sm" onClick={()=>fileRef.current?.click()}>Импорт Excel</button><button className="btn ghost sm" onClick={exportRows}><Download size={14}/> Выгрузить Excel</button></div>{msg&&<div className="import-msg">{msg}</div>}<table className="resizable-cols"><thead><tr><th>Дисциплина</th><th>ЦК</th><th>Компьютерная аудитория</th><th>Художественный кабинет</th><th>Меловая доска</th><th>Обязательный тип аудитории</th><th/></tr></thead><tbody>{filtered.map(x=><tr key={x.id}><td><input value={x.name} onChange={e=>update(x.id,"name",e.target.value)}/></td><td><select value={x.departmentId||""} onChange={e=>update(x.id,"departmentId",e.target.value)}><option value="">—</option>{data.departments.map(d=><option key={d.id} value={d.id}>{d.name}</option>)}</select></td><td><input type="checkbox" checked={!!x.requiresComputerRoom} onChange={e=>update(x.id,"requiresComputerRoom",e.target.checked)}/></td><td><input type="checkbox" checked={!!x.requiresArtRoom} onChange={e=>update(x.id,"requiresArtRoom",e.target.checked)}/></td><td><input type="checkbox" checked={!!x.requiresChalkboard} onChange={e=>update(x.id,"requiresChalkboard",e.target.checked)}/></td><td><select value={x.requiredRoomTypeId||""} onChange={e=>update(x.id,"requiredRoomTypeId",e.target.value)}><option value="">—</option>{data.roomTypes.map(r=><option key={r.id} value={r.id}>{r.name}</option>)}</select></td><td><button className="icon-btn danger" onClick={()=>remove(x.id)}><Trash2 size={15}/></button></td></tr>)}{!filtered.length&&<tr><td colSpan={7} className="empty-row">Дисциплин пока нет</td></tr>}</tbody></table><div className="avail-hint">Ширину столбцов можно менять мышью за правый край заголовка.</div><button className="btn ghost" onClick={add}><Plus size={15}/> Добавить дисциплину</button></div>;
 }
 
 function ListsPanel({ data, set }) {
@@ -7527,6 +7606,7 @@ function ListsPanel({ data, set }) {
         })}
       </div>
 
+      {sub === "streamTemplates" && <StreamTemplatesPanel data={data} set={set}/>}
       {sub === "departments" && (
         <SimpleTable
           items={data.departments} setItems={set("departments")}
@@ -7856,9 +7936,223 @@ function LoadsPagination({ page, totalPages, totalCount, pageSize, setPage, setP
   );
 }
 
+function fastLoadDefaults(data) {
+  return {subjectId:"",teacherId:"",typeId:data.lessonTypes[0]?.id||"",hours:6,format:"inperson",subgroup:0,roomType:"любая",allowedRoomIds:[],twoRooms:false,pairing:"none",position:"any",profileSubject:false,expectedStudents:"",linkInPerson:false,linkRemote:false,coKey:""};
+}
+function buildFastLoadBatch(data, groupIds, rows, sequence, start) {
+  const maxWeeks=totalSemesterWeeks(data.config);
+  const fail=message=>({ok:false,message});
+  if(!maxWeeks||!Number.isInteger(start)||start<1||start>maxWeeks)return fail("Укажите начало в пределах семестра.");
+  if(!groupIds.length||!rows.length)return fail("Выберите группы и добавьте хотя бы одну строку.");
+  if(sequence&&rows.length<2)return fail("Добавьте минимум два этапа.");
+  const groups=new Map(data.groups.map(g=>[g.id,g])), teachers=new Map(data.teachers.map(t=>[t.id,t])), subjects=new Map(data.subjects.map(s=>[s.id,s])), types=new Map(data.lessonTypes.map(t=>[t.id,t]));
+  const usable=(gid,w)=>{if(w<1||w>maxWeeks||isGroupExamWeek(data,gid,w))return 0;let days=0;for(let d=0;d<(data.config.activeDays||[]).length;d++){const date=dateForWeekDay(data.config,w,d);if(data.config.activeDays[d]&&Number(groups.get(gid)?.dayOff)!==d&&date>=data.config.semesterStart&&date<=data.config.semesterEnd&&!isNoClassDate(data,date)&&!isGroupOnPractice(data,gid,date))days++;}return Math.min(18,days*(Number(dailyLoadRuleForGroup(data.config,groups.get(gid)).maxPairs)||5));};
+  const added=[], entries=[], seqIds=new Map(), seen=new Set(), byRow=[];
+  const selected=new Set(groupIds);
+  for(let i=0;i<rows.length;i++){
+    const r=rows[i], teacher=teachers.get(r.teacherId), label="Строка "+(i+1);
+    if(!teacher||!subjects.has(r.subjectId)||!types.has(r.typeId)||!Number.isInteger(Number(r.hours))||Number(r.hours)<=0)return fail(label+": выберите дисциплину, преподавателя, вид занятия и целое число ак.ч.");
+    const targets=sequence?groupIds:(r.groupIds||groupIds);
+    if(!targets.length||targets.some(g=>!selected.has(g)||!groups.has(g)))return fail(label+": выберите группы из общего списка.");
+    if(r.allowedRoomIds.some(id=>!data.rooms.some(x=>x.id===id)))return fail(label+": выберите существующие аудитории.");
+    if(r.roomType!=="любая"&&!data.roomTypes.some(x=>x.id===r.roomType))return fail(label+": выберите существующий тип аудитории.");
+    if(r.expectedStudents!==""&&(!Number.isInteger(Number(r.expectedStudents))||Number(r.expectedStudents)<1))return fail(label+": число студентов должно быть положительным целым.");
+    const fmt=teacher.remoteOnly?"remote":r.format;
+    if(sequence&&(r.linkInPerson||r.linkRemote||String(r.coKey||"").trim()))return fail(label+": последовательные этапы нельзя объединять в потоки или параллельные связки.");
+    if(sequence&&(r.subjectId!==rows[0].subjectId||r.typeId!==rows[0].typeId||String(r.subgroup)!==String(rows[0].subgroup)))return fail("Для последовательных этапов дисциплина, вид занятия и подгруппа должны совпадать.");
+    const rowEntries=[];
+    for(const gid of [...new Set(targets)]){
+      const g=groups.get(gid);
+      const count=Math.max(1,Number(g.subgroupCount)||2);
+      const subs=r.subgroup==="all"?Array.from({length:count},(_,n)=>n+1):[Number(r.subgroup)||0];
+      if(subs.some(s=>s<0||s>count))return fail(label+": у группы "+g.name+" нет такой подгруппы.");
+      for(const subgroup of subs){
+        const duplicate=(l)=>l.groupId===gid&&l.subjectId===r.subjectId&&l.typeId===r.typeId&&Number(l.subgroup||0)===subgroup&&(sequence||l.teacherId===r.teacherId);
+        if(data.loads.some(duplicate))return fail(label+": такая нагрузка уже есть у группы "+g.name+". Ничего не добавлено.");
+        const key=JSON.stringify([gid,r.subjectId,r.typeId,subgroup,r.teacherId]);
+        if(!sequence&&seen.has(key))return fail(label+": одинаковые строки для "+g.name+" в пакете.");
+        seen.add(key);
+        const sk=gid+"|"+subgroup;if(sequence&&!seqIds.has(sk))seqIds.set(sk,uid());
+        const l={id:uid(),groupId:gid,teacherId:r.teacherId,subjectId:r.subjectId,typeId:r.typeId,subgroup,roomType:r.roomType,pairsPerWeek:0,weekPattern:"perWeek",weeklyPairs:{},customWeeks:[],graphMode:"manual",graphLocked:sequence,format:fmt,canBeRemote:fmt!=="inperson",remotePercent:fmt==="remote"?100:fmt==="auto"?50:0,mandatoryRemoteAssemblies:0,streamId:"",streamGroupIds:[],remoteSubgroupLoadIds:[],coScheduleId:"",allowedRoomIds:[...r.allowedRoomIds],twoRooms:fmt!=="remote"&&!!r.twoRooms,pairing:r.pairing,position:r.position,profileSubject:!!r.profileSubject,expectedStudents:r.expectedStudents===""?"":Number(r.expectedStudents),...(sequence?{sequenceId:seqIds.get(sk),sequenceOrder:i+1,sequenceHours:Number(r.hours)}:{})};
+        // Explicit sequence already has a chronological placement phase; pairing inside
+        // the stage remains a user choice but can't be combined with simultaneous links.
+        const e={l,r,i,hours:Number(r.hours),index:entries.length};entries.push(e);rowEntries.push(e);added.push(l);
+      }
+    }
+    byRow.push(rowEntries);
+  }
+  // Union-find gives each connected component a common weekly graph. Existing
+  // rows are never modified, and all links are created bidirectionally.
+  const parents=entries.map(e=>e.index);
+  const root=i=>{while(parents[i]!==i){parents[i]=parents[parents[i]];i=parents[i];}return i;};
+  const join=list=>{for(let i=1;i<list.length;i++)parents[root(list[i].index)]=root(list[0].index);};
+  const sameHours=list=>list.every(e=>e.hours===list[0].hours);
+  const buckets=(list,key)=>{const m=new Map();for(const e of list){const k=key(e);const a=m.get(k)||[];a.push(e);m.set(k,a);}return [...m.values()];};
+  for(let i=0;i<byRow.length;i++){
+    const list=byRow[i],r=rows[i];
+    if(!r.linkInPerson)continue;
+    if(list.some(e=>e.l.format==="remote"||e.l.subgroup!==0))return fail("Строка "+(i+1)+": очный поток требует целые группы и очный или комбинированный формат.");
+    const name=types.get(r.typeId)?.name;
+    if(!isLectureLessonTypeName(name)&&!isPracticalLessonTypeName(name))return fail("Строка "+(i+1)+": очный поток поддерживается для лекций и практических занятий.");
+    if(list.length<2)return fail("Строка "+(i+1)+": для очного потока нужны минимум две группы.");
+    if(!list.every(e=>sameStreamStudyStage(groups.get(e.l.groupId),groups.get(list[0].l.groupId))))return fail("Строка "+(i+1)+": у групп очного потока должны совпадать этапы обучения.");
+    const streamId=(isPracticalLessonTypeName(name)?"practical_stream_":"stream_")+uid();
+    for(const e of list){e.l.streamId=streamId;e.l.streamGroupIds=list.filter(x=>x!==e).map(x=>x.l.groupId);}join(list);
+  }
+  const remoteEntries=entries.filter(e=>e.r.linkRemote);
+  if(remoteEntries.some(e=>e.l.format==="inperson"))return fail("ДО-связь требует дистанционный или комбинированный формат.");
+  if(remoteEntries.some(e=>!isLectureLessonTypeName(types.get(e.l.typeId)?.name)&&!isPracticalLessonTypeName(types.get(e.l.typeId)?.name)))return fail("ДО-связь в автоматической расстановке поддерживается для лекций и практических занятий.");
+  for(const list of buckets(remoteEntries,e=>JSON.stringify([e.l.subjectId,e.l.teacherId,e.l.typeId,e.l.format]))){
+    if(list.length<2)return fail("ДО-связь: для "+subjects.get(list[0].l.subjectId)?.name+" требуется минимум два участника с одинаковыми преподавателем, видом и форматом.");
+    if(!sameHours(list))return fail("У участников одной ДО-связи в пакете должно быть одинаковое число часов.");
+    for(const sameGroup of buckets(list,e=>e.l.groupId))if(sameGroup.length>1&&sameGroup.some(e=>e.l.subgroup===0))return fail("ДО-связь не может одновременно включать целую группу и её подгруппу.");
+    for(const e of list)e.l.remoteSubgroupLoadIds=list.filter(x=>x!==e).map(x=>x.l.id);
+    join(list);
+  }
+  const coEntries=entries.filter(e=>String(e.r.coKey||"").trim());
+  if(coEntries.some(e=>e.l.subgroup===0||e.l.format==="remote"))return fail("Очная связка подгрупп: выберите подгруппы и очный или комбинированный формат.");
+  for(const list of buckets(coEntries,e=>JSON.stringify([e.l.groupId,String(e.r.coKey).trim()]))){
+    if(list.length<2||new Set(list.map(e=>e.l.subgroup)).size!==list.length)return fail("Очная связка "+list[0].r.coKey+": нужны разные подгруппы одной группы, по одной строке на подгруппу.");
+    if(!sameHours(list))return fail("Очная связка "+list[0].r.coKey+": часы участников должны совпадать.");
+    const id=uid();for(const e of list)e.l.coScheduleId=id;join(list);
+  }
+  const usedByGroup=new Map();
+  for(const gid of groupIds){
+    const used={};usedByGroup.set(gid,used);
+    const own=data.loads.filter(l=>l.groupId===gid), inherited=data.loads.filter(l=>l.groupId!==gid&&(l.streamGroupIds||[]).includes(gid)&&!own.some(x=>x.streamId&&x.streamId===l.streamId));
+    for(const l of [...own,...inherited.filter((l,i,a)=>!l.streamId||a.findIndex(x=>x.streamId===l.streamId)===i)])for(let w=1;w<=maxWeeks;w++){
+      const units=(l.weekPattern||"perWeek")==="perWeek"?Number(l.weeklyPairs?.[w])||0:((l.weekPattern==="custom"?(l.customWeeks||[]).map(Number).includes(w):l.weekPattern==="odd"||l.weekPattern==="even"?parityForWeekNumber(data.config,w)===l.weekPattern:true)?Number(l.pairsPerWeek)||0:0);
+      used[w]=(used[w]||0)+units*(Number(l.subgroup)>0?.5:1);
+    }
+  }
+  const cursor=new Map();
+  const bundles=buckets(entries,e=>root(e.index)).sort((a,b)=>a[0].i-b[0].i);
+  for(const bundle of bundles){
+    if(!sameHours(bundle))return fail("Связанные строки должны иметь одинаковое число часов.");
+    const weightByGroup=new Map();
+    for(const e of bundle)weightByGroup.set(e.l.groupId,(weightByGroup.get(e.l.groupId)||0)+(e.l.subgroup>0?.5:1));
+    const first=sequence?Math.max(start,...bundle.map(e=>cursor.get(e.l.sequenceId)||start)):start;
+    let left=bundle[0].hours/2,last=first;const wp={};
+    for(let w=first;w<=maxWeeks&&left>0;w++){
+      let free=Infinity;for(const [gid,weight] of weightByGroup)free=Math.min(free,Math.max(0,Math.floor((usable(gid,w)-(usedByGroup.get(gid)[w]||0))/weight*2)/2));
+      const take=Math.min(free,left);if(take<=0)continue;
+      wp[w]=take;left-=take;last=w;
+      for(const [gid,weight] of weightByGroup){const used=usedByGroup.get(gid);used[w]=(used[w]||0)+take*weight;}
+    }
+    if(left>0)return fail("Недостаточно места в графике для "+[...weightByGroup.keys()].map(id=>groups.get(id)?.name).join(", ")+". Измените начало или часы; ничего не сохранено.");
+    for(const e of bundle){e.l.weeklyPairs={...wp};if(sequence)cursor.set(e.l.sequenceId,last);}
+  }
+  return {ok:true,loads:added,streams:new Set(added.map(l=>l.streamId).filter(Boolean)).size,remoteLinks:buckets(remoteEntries,e=>JSON.stringify([e.l.subjectId,e.l.teacherId,e.l.typeId,e.l.format])).length,coLinks:new Set(added.map(l=>l.coScheduleId).filter(Boolean)).size};
+}
+function FastLoadEditor({data,set,onClose}){
+  const maxWeeks=totalSemesterWeeks(data.config);
+  const [gids,setGids]=useState([]),[sequence,setSequence]=useState(false),[defaults,setDefaults]=useState(()=>fastLoadDefaults(data)),[start,setStart]=useState(Math.max(1,Math.min(maxWeeks||1,weekNumberOf(data.config.semesterStart,todayISO())||1))),[rows,setRows]=useState([{id:uid(),override:{}}]),[msg,setMsg]=useState(""),[expanded,setExpanded]=useState([]),[presetName,setPresetName]=useState(""),[bulkFields,setBulkFields]=useState(["typeId","format","roomType","allowedRoomIds","twoRooms","pairing","position","profileSubject","linkInPerson","linkRemote","coKey"]);
+  const [presets,setPresets]=useState(()=>{try{const p=JSON.parse(localStorage.getItem("ktmu-fast-load-presets")||"[]");return Array.isArray(p)?p.filter(x=>x&&x.name&&x.settings):[];}catch{return [];}});
+  const opts=arr=>[...arr].sort((a,b)=>String(a.name).localeCompare(String(b.name),"ru",{numeric:true})).map(x=>({value:x.id,label:x.name}));
+  const teacherOptions=opts(data.teachers),groupOptions=opts(data.groups),subjectOptions=opts(data.subjects),roomOptions=opts(data.rooms);
+  const patchDefault=(key,value)=>setDefaults(d=>({...d,[key]:value}));
+  const bulkOptions=[["subjectId","Дисциплина"],["teacherId","Преподаватель"],["typeId","Вид занятия"],["hours","Часы"],["format","Формат"],["subgroup","Подгруппа"],["roomType","Тип аудитории"],["allowedRoomIds","Список аудиторий"],["twoRooms","Две аудитории"],["pairing","Спаривание"],["position","Позиция"],["profileSubject","Профильная дисциплина"],["expectedStudents","Количество студентов"],["linkInPerson","Очный поток"],["linkRemote","ДО-связь"],["coKey","Код связки подгрупп"]].map(([value,label])=>({value,label}));
+  const applyAll=()=>{if(!bulkFields.length)return;setRows(old=>old.map(r=>({...r,override:Object.fromEntries(Object.entries(r.override).filter(([k])=>!bulkFields.includes(k)))})));setMsg("Выбранные общие параметры теперь применяются ко всем строкам.");};
+  const patchRow=(id,key,value)=>setRows(old=>old.map(r=>r.id===id?{...r,override:{...r.override,[key]:value}}:r));
+  const move=(i,d)=>setRows(old=>{const out=[...old];if(i+d>=0&&i+d<out.length)[out[i],out[i+d]]=[out[i+d],out[i]];return out;});
+  const effective=row=>({...defaults,...row.override,...(sequence?{subjectId:defaults.subjectId,typeId:defaults.typeId,subgroup:defaults.subgroup,groupIds:gids,linkInPerson:false,linkRemote:false,coKey:"",pairing:"none"}:{})});
+  const effectiveRows=rows.map(effective);
+  const total=effectiveRows.reduce((n,r)=>n+(Number(r.hours)||0),0);
+  const setStoredPresets=next=>{setPresets(next);try{localStorage.setItem("ktmu-fast-load-presets",JSON.stringify(next));}catch{setMsg("Не удалось сохранить шаблон в этом браузере.");}};
+  const savePreset=()=>{const name=presetName.trim();if(!name){setMsg("Введите название шаблона параметров.");return;}const id=presets.find(p=>p.name===name)?.id||uid();setStoredPresets([...presets.filter(p=>p.id!==id),{id,name,settings:{...defaults,allowedRoomIds:[...defaults.allowedRoomIds]}}]);setMsg("Шаблон общих параметров сохранён в этом браузере.");};
+  const subgroupOptions=[{value:0,label:"Вся группа"},{value:"all",label:"Все подгруппы отдельными строками"},...Array.from({length:Math.max(2,...gids.map(id=>Number(data.groups.find(g=>g.id===id)?.subgroupCount)||2))},(_,i)=>({value:i+1,label:"Подгруппа "+(i+1)}))];
+  const typeSelect=(value,onChange)=><select value={value||""} onChange={e=>onChange(e.target.value)}><option value="">Вид занятия…</option>{data.lessonTypes.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select>;
+  const formatSelect=(value,onChange,teacherId)=><select value={data.teachers.find(t=>t.id===teacherId)?.remoteOnly?"remote":value} disabled={!!data.teachers.find(t=>t.id===teacherId)?.remoteOnly} onChange={e=>onChange(e.target.value)}><option value="inperson">Только очно</option><option value="remote">Только ДО</option><option value="auto">Комбинированно · 50% ДО</option></select>;
+  const extraFields=(v,change,includeGroups=false)=><div className="fast-load-field-grid">
+    {includeGroups&&!sequence&&<div className="fast-load-field"><span>Группы строки</span><MultiFilterSelect emptyLabel="Не выбраны" label="Группы" options={groupOptions.filter(o=>gids.includes(o.value))} values={v.groupIds||gids} onChange={x=>change("groupIds",x)}/><small>Без изменения — весь общий список.</small></div>}
+    {includeGroups&&!sequence&&<label>Подгруппа<select value={String(v.subgroup)} onChange={e=>change("subgroup",e.target.value==="all"?"all":Number(e.target.value))}>{subgroupOptions.map(x=><option key={x.value} value={x.value}>{x.label}</option>)}</select></label>}
+    <label>Тип аудитории<select value={v.roomType} onChange={e=>change("roomType",e.target.value)}><option value="любая">Любая подходящая</option>{data.roomTypes.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label>
+    <div className="fast-load-field"><span>Конкретные допустимые аудитории</span><MultiFilterSelect emptyLabel="По типу аудитории" label="Аудитории" options={roomOptions} values={v.allowedRoomIds} onChange={x=>change("allowedRoomIds",x)}/></div>
+    {!sequence&&<label>Спаривание<select value={v.pairing} onChange={e=>change("pairing",e.target.value)}><option value="none">Не важно</option><option value="block2">Сдвоенные</option><option value="single">Не рядом</option><option value="block3">Тройка</option><option value="block4">Четвёрка</option><option value="oneDay">Все пары в один день</option></select></label>}
+    <label>Позиция в дне<select value={v.position} onChange={e=>change("position",e.target.value)}><option value="any">Любая</option><option value="first">Первая</option><option value="last">Последняя</option></select></label>
+    <label>Количество студентов<input type="number" min={1} placeholder="Автоматически" value={v.expectedStudents} onChange={e=>change("expectedStudents",e.target.value)}/></label>
+    <label className="fast-load-check"><input type="checkbox" checked={!!v.twoRooms} onChange={e=>change("twoRooms",e.target.checked)}/> Требуются две аудитории</label>
+    <label className="fast-load-check"><input type="checkbox" checked={!!v.profileSubject} onChange={e=>change("profileSubject",e.target.checked)}/> Профильная дисциплина</label>
+    {!sequence&&<><label className="fast-load-check"><input type="checkbox" checked={!!v.linkInPerson} onChange={e=>change("linkInPerson",e.target.checked)}/> Очный поток выбранных групп</label>
+    <label className="fast-load-check"><input type="checkbox" checked={!!v.linkRemote} onChange={e=>change("linkRemote",e.target.checked)}/> Объединить дистанционную часть</label>
+    <label>Код очной связки подгрупп<input placeholder="Напр. А (необязательно)" value={v.coKey} onChange={e=>change("coKey",e.target.value)}/><small>Одинаковый код связывает разные подгруппы внутри одной группы. Для всех подгрупп одной строки достаточно одного кода.</small></label></>}
+  </div>;
+  const fromPlan=()=>{
+    const g=data.groups.find(x=>x.id===gids[0]);const base=g?.educationBase||"9";
+    const planned=(data.curriculumPlan||[]).filter(p=>p.specialtyId===g?.specialtyId&&(p.educationBase||"9")===base&&Number(p.semesterNumber||1)===Number(g?.curriculumSemester||1)&&Number(p.totalHours)>0);
+    const available=planned.filter(p=>!gids.some(gid=>data.loads.some(l=>l.groupId===gid&&l.subjectId===p.subjectId&&l.typeId===p.lessonTypeId&&(defaults.subgroup==="all"?Number(l.subgroup)>0:Number(l.subgroup||0)===Number(defaults.subgroup)))));
+    if(!available.length){setMsg("Нет неназначенных строк учебного плана выбранной группы.");return;}
+    if(rows.some(r=>Object.keys(r.override).length)&&!window.confirm("Заменить текущий черновик строками учебного плана?"))return;
+    setRows(available.map(p=>({id:uid(),override:{subjectId:p.subjectId,typeId:p.lessonTypeId||defaults.typeId,hours:Number(p.totalHours)}})));setExpanded([]);setMsg("Заполнены дисциплины, виды занятия и часы из плана первой группы. Проверьте применимость для остальных групп.");
+  };
+  const submit=()=>{
+    const result=buildFastLoadBatch(data,gids,effectiveRows,sequence,Number(start));
+    if(!result.ok){setMsg(result.message);return;}
+    const summary="Создать "+result.loads.length+" строк нагрузки и график?\nОчные потоки: "+result.streams+"; ДО-связки: "+result.remoteLinks+"; очные связки подгрупп: "+result.coLinks+".";
+    if(!window.confirm(summary))return;
+    set("loads")(old=>[...old,...result.loads]);onClose();
+  };
+  return <Modal title="Быстрое распределение нагрузки" onClose={onClose} modalClass="fast-load-modal">
+    <div style={{display:"grid",gap:12}}>
+      <div className="fast-load-common">
+        <h3>Группы и общие параметры</h3>
+        <div className="fast-load-field-grid">
+          <div className="fast-load-field"><span>Группы</span><MultiFilterSelect emptyLabel="Не выбраны" label="Выбрать группы" options={groupOptions} values={gids} onChange={setGids}/></div>
+          <label>Выбрать группы по шаблону<select value="" onChange={e=>{const t=(data.config.streamTemplates||[]).find(x=>x.id===e.target.value);if(t)setGids(t.groupIds.filter(id=>data.groups.some(g=>g.id===id)));}}><option value="">Шаблон потока…</option>{(data.config.streamTemplates||[]).map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label>
+          <label>Дисциплина по умолчанию<SearchableSelect value={defaults.subjectId} options={subjectOptions} onChange={v=>patchDefault("subjectId",v)} placeholder="Дисциплина"/></label>
+          <label>Преподаватель по умолчанию<SearchableSelect value={defaults.teacherId} options={teacherOptions} onChange={v=>patchDefault("teacherId",v)} placeholder="Преподаватель"/></label>
+          <label>Вид занятия по умолчанию{typeSelect(defaults.typeId,v=>patchDefault("typeId",v))}</label>
+          <label>Формат по умолчанию{formatSelect(defaults.format,v=>patchDefault("format",v),defaults.teacherId)}</label>
+          <label>Часов на строку<input type="number" min={1} value={defaults.hours} onChange={e=>patchDefault("hours",e.target.value)}/></label>
+          <label>Начальная неделя<select value={start} onChange={e=>setStart(Number(e.target.value))}>{Array.from({length:maxWeeks},(_,i)=><option key={i} value={i+1}>{displayWeek(i+1)}</option>)}</select></label>
+          <label>Подгруппа<select value={String(defaults.subgroup)} onChange={e=>patchDefault("subgroup",e.target.value==="all"?"all":Number(e.target.value))}>{subgroupOptions.map(x=><option key={x.value} value={x.value}>{x.label}</option>)}</select></label>
+          <label className="fast-load-check"><input type="checkbox" checked={sequence} onChange={e=>setSequence(e.target.checked)}/> Последовательные преподаватели одной дисциплины</label>
+        </div>
+        <details open><summary>Аудитории, ограничения и связи</summary>{extraFields(defaults,patchDefault)}</details>
+        <div className="quick-add-row" style={{marginTop:8}}>
+          <select value="" onChange={e=>{const p=presets.find(x=>x.id===e.target.value);if(p){const d={...fastLoadDefaults(data),...p.settings};d.allowedRoomIds=(d.allowedRoomIds||[]).filter(id=>data.rooms.some(r=>r.id===id));if(!data.roomTypes.some(t=>t.id===d.roomType))d.roomType="любая";if(!data.lessonTypes.some(t=>t.id===d.typeId))d.typeId=data.lessonTypes[0]?.id||"";if(!data.teachers.some(t=>t.id===d.teacherId))d.teacherId="";if(!data.subjects.some(t=>t.id===d.subjectId))d.subjectId="";setDefaults(d);setPresetName(p.name);}}}><option value="">Загрузить сохранённые параметры…</option>{presets.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select>
+          <input value={presetName} placeholder="Название шаблона" onChange={e=>setPresetName(e.target.value)}/><button className="btn ghost sm" onClick={savePreset}>Сохранить параметры</button>
+          {presets.some(p=>p.name===presetName.trim())&&<button className="btn ghost sm" onClick={()=>{setStoredPresets(presets.filter(p=>p.name!==presetName.trim()));setPresetName("");}}>Удалить шаблон</button>}
+        </div>
+      </div>
+      <div className="quick-add-row"><h3 style={{margin:0}}>{sequence?"Этапы преподавателей":"Строки назначения"}</h3>{!sequence&&<button className="btn ghost sm" disabled={!gids.length} onClick={fromPlan}>Заполнить из учебного плана</button>}<MultiFilterSelect label="Применить поля" emptyLabel="Нет полей" options={bulkOptions} values={bulkFields} onChange={setBulkFields}/><button className="btn ghost sm" disabled={!bulkFields.length} onClick={applyAll}>Применить общие ко всем</button></div>
+      <small>Новые строки наследуют общие параметры. Измените только исключения; раскрывайте «Параметры» для индивидуальных связей, аудиторий и подгрупп.</small>
+      <div className="table-wrap"><table className="fast-load-rows"><thead><tr>{sequence?<th>Этап</th>:<th>Дисциплина / вид занятия</th>}<th>Преподаватель</th><th>Ак. ч.</th><th>Формат</th><th>Параметры</th></tr></thead><tbody>{rows.map((r,i)=>{
+        const v=effectiveRows[i],change=(k,val)=>patchRow(r.id,k,val),open=expanded.includes(r.id);
+        return <Fragment key={r.id}><tr><td>{sequence?<><b>{i+1}</b> <button className="btn ghost xs" disabled={!i} onClick={()=>move(i,-1)}>↑</button><button className="btn ghost xs" disabled={i===rows.length-1} onClick={()=>move(i,1)}>↓</button></>:<><SearchableSelect value={v.subjectId} options={subjectOptions} onChange={x=>change("subjectId",x)} placeholder="Дисциплина"/>{typeSelect(v.typeId,x=>change("typeId",x))}</>}</td><td><SearchableSelect value={v.teacherId} options={teacherOptions} onChange={x=>change("teacherId",x)} placeholder="Преподаватель"/></td><td><input type="number" min={1} value={v.hours} onChange={e=>change("hours",e.target.value)} style={{width:66}}/></td><td>{formatSelect(v.format,x=>change("format",x),v.teacherId)}{v.format==="auto"&&!data.teachers.find(t=>t.id===v.teacherId)?.remoteOnly&&!isLectureLessonTypeName(data.lessonTypes.find(t=>t.id===v.typeId)?.name)&&!isPracticalLessonTypeName(data.lessonTypes.find(t=>t.id===v.typeId)?.name)&&<small>Для этого вида автопланировщик использует очный режим.</small>}</td><td><div className="quick-add-row"><button className="btn ghost sm" onClick={()=>setExpanded(old=>open?old.filter(id=>id!==r.id):[...old,r.id])}>{open?"Свернуть":"Параметры"}</button><button className="btn ghost xs" title="Скопировать строку" onClick={()=>setRows(old=>[...old.slice(0,i+1),{id:uid(),override:{...r.override}},...old.slice(i+1)])}>Копия</button><button className="icon-btn danger" title="Удалить строку" disabled={rows.length===1} onClick={()=>setRows(old=>old.filter(x=>x.id!==r.id))}><Trash2 size={14}/></button></div><small>{[v.linkInPerson?"Очный поток":"",v.linkRemote?"ДО-связь":"",v.coKey?"Связка "+v.coKey:"",v.allowedRoomIds.length?v.allowedRoomIds.length+" каб.":"",v.subgroup==="all"?"Все п/г":v.subgroup?"п/г "+v.subgroup:""].filter(Boolean).join(" · ")|| (Object.keys(r.override).length?"Индивидуальные":"Общие параметры")}</small></td></tr>
+          {open&&<tr><td colSpan={5}><div className="fast-load-details">{extraFields(v,change,true)}<button className="btn ghost sm" onClick={()=>setRows(old=>old.map(x=>x.id===r.id?{...x,override:{}}:x))}>Вернуть общие параметры</button></div></td></tr>}</Fragment>;
+      })}</tbody></table></div>
+      <div className="quick-add-row"><button className="btn ghost sm" onClick={()=>setRows(old=>[...old,{id:uid(),override:{}}])}>+ {sequence?"Этап":"Строка"}</button><b>{total} ак.ч. по строкам · {gids.length} групп</b></div>
+      <small>Связанные строки получают общий недельный график. Часы учитываются с лимитом 36 ак.ч. на группу. {sequence?"Этапы фиксируются и выполняются по порядку, без потоков и параллельных связок.":"Остальные строки распределяются независимо."}</small>
+      {msg&&<div className="notice" role="status">{msg}</div>}
+      <div className="modal-actions"><button className="btn ghost" onClick={onClose}>Отмена</button><button className="btn primary" onClick={submit}>Создать нагрузки и график</button></div>
+    </div>
+  </Modal>;
+}
+function StreamTemplatesPanel({data,set}){
+  const templates=data.config.streamTemplates||[], [name,setName]=useState(""),[gids,setGids]=useState([]),[selected,setSelected]=useState(""),[manualStream,setManualStream]=useState(false),[candidateGroups,setCandidateGroups]=useState({}),[rejected,setRejected]=useState([]),[msg,setMsg]=useState("");
+  const opts=[...data.groups].sort((a,b)=>a.name.localeCompare(b.name,"ru",{numeric:true})).map(g=>({value:g.id,label:g.name}));
+  const saveTemplate=()=>{if(!name.trim()||gids.length<2){setMsg("Укажите название и минимум две группы.");return;}const id=selected||uid();set("config")(c=>({...c,streamTemplates:[...(c.streamTemplates||[]).filter(t=>t.id!==id),{id,name:name.trim(),groupIds:gids,rejected:[]}]}));setSelected(id);setCandidateGroups({});setRejected([]);setMsg("Шаблон сохранён. Проверьте предложения ниже.");};
+  const template=templates.find(t=>t.id===selected);
+  const buckets=new Map();
+  if(template||manualStream)for(const l of data.loads){if(!(manualStream?(gids.length===0||gids.includes(l.groupId)):template.groupIds.includes(l.groupId))||l.sequenceId||l.streamId||(l.streamGroupIds||[]).length)continue;const key=JSON.stringify([l.subjectId,l.teacherId,l.typeId,Number(l.subgroup||0),l.format||"inperson"]);const list=buckets.get(key)||[];list.push(l);buckets.set(key,list);}
+  const proposals=[...buckets.entries()].filter(([k,ls])=>new Set(ls.map(l=>l.groupId)).size>=2&&new Set(ls.map(l=>l.groupId)).size===ls.length&&!rejected.includes(k)&&(manualStream||!(template?.rejected||[]).includes(k)));
+  const approve=(key,ls)=>{const ids=candidateGroups[key]||ls.map(l=>l.groupId), chosen=ls.filter(l=>ids.includes(l.groupId));if(chosen.length<2){setMsg("Для потока нужны минимум две группы.");return;}const rowIds=new Set(chosen.map(l=>l.id)),sid="stream_"+uid();set("loads")(prev=>prev.map(l=>rowIds.has(l.id)?{...l,streamId:sid,streamGroupIds:chosen.map(x=>x.groupId).filter(x=>x!==l.groupId)}:l));setMsg("Поток подтверждён. Графики участников сохранены.");};
+  const live=new Map();for(const l of data.loads)if(l.streamId){const a=live.get(l.streamId)||[];a.push(l);live.set(l.streamId,a);}
+  const label=(arr,id)=>arr.find(x=>x.id===id)?.name||"—";
+  return <div className="table-wrap" style={{padding:14}}>
+    <h3>Шаблоны объединения групп</h3><div className="quick-add-row"><select value={selected} onChange={e=>{const t=templates.find(t=>t.id===e.target.value);setSelected(t?.id||"");setManualStream(false);setName(t?.name||"");setGids(t?.groupIds||[]);setCandidateGroups({});setRejected([]);}}><option value="">Новый шаблон</option>{templates.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select><input placeholder="Название шаблона" value={name} onChange={e=>setName(e.target.value)}/><MultiFilterSelect label="Группы" options={opts} values={gids} onChange={setGids}/><button className="btn primary sm" onClick={saveTemplate}>Сохранить шаблон</button><button className="btn ghost sm" onClick={()=>{setManualStream(v=>!v);setCandidateGroups({});setRejected([]);}}>{manualStream?"Закрыть ручное объединение":"Добавить поток вручную"}</button>{template&&<button className="btn danger sm" onClick={()=>{if(!window.confirm("Удалить шаблон? Уже подтверждённые потоки сохранятся."))return;set("config")(c=>({...c,streamTemplates:(c.streamTemplates||[]).filter(t=>t.id!==selected)}));setSelected("");setName("");setGids([]);}}>Удалить шаблон</button>}</div>
+    {msg&&<div className="notice">{msg}</div>}
+    {(template||manualStream)&&<><h3>{manualStream?"Ручное объединение":"Предлагаемые потоки"} ({proposals.length})</h3><p className="avail-hint">Предлагаются только строки с одинаковыми дисциплиной, преподавателем, видом занятия, подгруппой и форматом. Уже объединённые строки не затрагиваются.</p>{proposals.map(([key,ls])=><div key={key} style={{padding:10,borderBottom:"1px solid #ddd"}}><b>{label(data.subjects,ls[0].subjectId)} · {label(data.teachers,ls[0].teacherId)} · {label(data.lessonTypes,ls[0].typeId)}</b><div className="quick-add-row">{ls.map(l=><label key={l.id}><input type="checkbox" checked={(candidateGroups[key]||ls.map(x=>x.groupId)).includes(l.groupId)} onChange={e=>setCandidateGroups(old=>{const cur=old[key]||ls.map(x=>x.groupId);return {...old,[key]:e.target.checked?[...cur,l.groupId]:cur.filter(x=>x!==l.groupId)};})}/>{label(data.groups,l.groupId)}</label>)}<button className="btn primary sm" onClick={()=>approve(key,ls)}>Подтвердить</button><button className="btn ghost sm" onClick={()=>{setRejected(old=>[...old,key]);if(!manualStream)set("config")(c=>({...c,streamTemplates:(c.streamTemplates||[]).map(t=>t.id===selected?{...t,rejected:[...new Set([...(t.rejected||[]),key])]}:t)}));}}>Не объединять</button></div></div>)}</>}
+    <h3>Назначенные потоки ({live.size})</h3><table><thead><tr><th>Дисциплина</th><th>Преподаватель</th><th>Группы</th><th/></tr></thead><tbody>{[...live].map(([sid,ls])=><tr key={sid}><td>{label(data.subjects,ls[0].subjectId)}</td><td>{label(data.teachers,ls[0].teacherId)}</td><td>{[...new Set(ls.flatMap(l=>[l.groupId,...(l.streamGroupIds||[])]))].map(id=>label(data.groups,id)).join(", ")}</td><td><button className="btn ghost sm" onClick={()=>{if(window.confirm("Разъединить этот поток? Часы и недельные графики сохранятся."))set("loads")(prev=>prev.map(l=>l.streamId===sid?{...l,streamId:"",streamGroupIds:[]}:l));}}>Разъединить</button></td></tr>)}</tbody></table>
+  </div>;
+}
+
 function LoadsPanel({ data, set, openStreamLoadId = "", onStreamRequestHandled = null, onTransferRemainingLoads = null }) {
   const { loads, groups, teachers, subjects, lessonTypes, departments, specialties, config } = data;
   const setLoads = set("loads");
+  const [fastLoadOpen,setFastLoadOpen]=useState(false);
+  const [streamTemplatesOpen,setStreamTemplatesOpen]=useState(false);
   const [search, setSearch] = useState("");
   const [filterSpec, setFilterSpec] = useState("");
   const [filterGroupIds, setFilterGroupIds] = useState([]);
@@ -7975,7 +8269,7 @@ function LoadsPanel({ data, set, openStreamLoadId = "", onStreamRequestHandled =
   const update = (id, key, val) => setLoads((prev) => prev.map((l) => {
     if (l.id !== id) return l;
     if (key === "teacherId" && String(val || "") !== String(l.teacherId || "")) {
-      const next = { ...l, teacherId: val };
+      const next = { ...l, teacherId: val, ...(teachers.find(t=>t.id===val)?.remoteOnly?{format:"remote",canBeRemote:true,remotePercent:100,mandatoryRemoteAssemblies:0}:{}) };
       delete next.transferEffectiveFrom;
       delete next.transferFromTeacherId;
       delete next.transferOriginLoadId;
@@ -7986,6 +8280,7 @@ function LoadsPanel({ data, set, openStreamLoadId = "", onStreamRequestHandled =
     return { ...l, [key]: val };
   }));
   const setDeliveryMode = (load, mode) => {
+    if(mode!=="remote"&&teachers.find(t=>t.id===load.teacherId)?.remoteOnly){window.alert("Этот преподаватель может вести занятия только дистанционно.");return;}
     const onlyInPerson = mode === "inperson";
     const onlyRemote = mode === "remote";
     // v1520: формат конкретной строки НЕ должен разрушать или переносить связи.
@@ -8778,6 +9073,12 @@ function LoadsPanel({ data, set, openStreamLoadId = "", onStreamRequestHandled =
 
 
       <div className="quick-add-row" style={{ flexWrap: "wrap" }}>
+        <button className="btn primary sm" onClick={()=>setFastLoadOpen(true)}>Быстрое распределение / несколько преподавателей</button>
+        <button className="btn ghost sm" onClick={()=>setStreamTemplatesOpen(v=>!v)}>Шаблоны и список потоков</button>
+      </div>
+      {fastLoadOpen&&<FastLoadEditor data={data} set={set} onClose={()=>setFastLoadOpen(false)}/>}
+      {streamTemplatesOpen&&<StreamTemplatesPanel data={data} set={set}/>}
+      <div className="quick-add-row" style={{ flexWrap: "wrap" }}>
         <select value={quickAddScope} onChange={(e) => setQuickAddScope(e.target.value)} style={{ width: "auto" }}><option value="group">по группе</option><option value="teacher">по преподавателю</option><option value="subject">по дисциплине</option><option value="specialty">по специальности</option></select>
         {quickAddScope === "group" && <SearchableSelect value={quickAddGroup} onChange={setQuickAddGroup} options={groupOptions} placeholder="Группа…" />}
         {quickAddScope === "teacher" && <SearchableSelect value={quickAddTeacher} onChange={setQuickAddTeacher} options={teacherOptions} placeholder="Преподаватель…" />}
@@ -8821,6 +9122,7 @@ function LoadsPanel({ data, set, openStreamLoadId = "", onStreamRequestHandled =
                   {subjects.find((s) => s.id === l.subjectId)?.requiresComputerRoom && (
                     <div className="computer-hint">💻 требуется компьютерная аудитория</div>
                   )}
+                  {l.sequenceId&&<div className="remote-note">Этап {l.sequenceOrder} · {l.sequenceHours} ак.ч.</div>}
                   {subjects.find((s) => s.id === l.subjectId)?.requiresArtRoom && (
                     <div className="computer-hint">🎨 требуется художественный кабинет</div>
                   )}
@@ -9604,6 +9906,7 @@ function GraphsPanel({ data, set, onPersistNow, activeUsers = [], currentUser = 
     if (byTypeName !== 0) return byTypeName;
     const subgroupA = Number(a.subgroup || 0), subgroupB = Number(b.subgroup || 0);
     if (subgroupA !== subgroupB) return subgroupA - subgroupB;
+    if(a.sequenceId || b.sequenceId){const cmp=String(a.sequenceId||"").localeCompare(String(b.sequenceId||""));if(cmp)return cmp;if(a.sequenceId)return Number(a.sequenceOrder)-Number(b.sequenceOrder);}
     const teacherA = String(byId(teachers, a.teacherId)?.name || "");
     const teacherB = String(byId(teachers, b.teacherId)?.name || "");
     return teacherA.localeCompare(teacherB, "ru", { sensitivity: "base", numeric: true });
@@ -9795,6 +10098,7 @@ function GraphsPanel({ data, set, onPersistNow, activeUsers = [], currentUser = 
       };
 
       const n = Number(value);
+      const seqError=sequenceWeekError(all,targetLoad,week,n);if(seqError){setImportMsg(seqError);return currentLoads;}
       const lectureStream = !!targetLoad.streamId && isLectureLessonTypeName(byId(lessonTypes,targetLoad.typeId)?.name) && linkedIds.size > 1;
       if (lectureStream) {
         return all.map((l) => {
@@ -9830,6 +10134,7 @@ function GraphsPanel({ data, set, onPersistNow, activeUsers = [], currentUser = 
 
   const clearWeeks = (loadId) => {
     const anchor = loads.find((l) => l.id === loadId); if (!anchor || graphRowLocked(anchor)) return;
+    if(anchor.sequenceId){setImportMsg("Этапы последовательности редактируются вручную по неделям.");return;}
     const linkedIds = graphLinkedIds(anchor);
     setLoads(loads.map((l) => linkedIds.has(l.id) ? { ...l, weekPattern: "perWeek", customWeeks: [], weeklyPairs: {}, graphMode: "manual" } : l));
   };
@@ -9922,7 +10227,7 @@ function GraphsPanel({ data, set, onPersistNow, activeUsers = [], currentUser = 
     const maxPairsPerDay = Number(dailyLoadRuleForGroup(config, group).maxPairs) || 5;
     const dayAvailability = groupWeekDayAvailability(gid, week);
     const days = dayAvailability.availableDays;
-    const capacityPairs = maxPairsPerDay * days;
+    const capacityPairs = Math.min(18, maxPairsPerDay * days);
     const factPairs = groupWeekPairTotal(gid, week);
     const result = { week, gid, maxPairsPerDay, days, nominalDays: dayAvailability.nominalDays, practiceBlockedDays: dayAvailability.practiceBlockedDays, partialPractice: dayAvailability.practiceBlockedDays > 0 && days > 0, fullPractice: dayAvailability.practiceBlockedDays > 0 && days === 0, capacityPairs, factPairs, overPairs: Math.max(0, factPairs - capacityPairs), freePairs: Math.max(0, capacityPairs - factPairs) };
     graphCapacityCache.set(cacheKey, result);
@@ -10066,6 +10371,7 @@ function GraphsPanel({ data, set, onPersistNow, activeUsers = [], currentUser = 
   };
 
   const computeAutoPairLimit = (l) => {
+    if(l.sequenceId && Number(l.sequenceHours)>0)return Number(l.sequenceHours)/2;
     // v1724: для лекционного потока лимит принадлежит конкретной строке группы.
     // Нельзя брать MIN по всем участникам: тогда группа с большим объёмом часов
     // теряет свои дополнительные пары. Общим будет только пересекающийся слой.
@@ -10377,6 +10683,7 @@ function GraphsPanel({ data, set, onPersistNow, activeUsers = [], currentUser = 
     else if (l.roomType && l.roomType !== "любая") opts = opts.filter((r) => r.typeId === l.roomType);
     if (subject.requiresComputerRoom) opts = opts.filter((r) => r.hasComputers);
     if (subject.requiresArtRoom) opts = opts.filter((r) => r.isArtRoom);
+    if (subject.requiresChalkboard) opts=opts.filter(r=>r.hasChalkboard);
     if (subject.requiredRoomTypeId) opts = opts.filter((r) => r.typeId === subject.requiredRoomTypeId);
     return opts.length;
   };
@@ -10440,6 +10747,7 @@ function GraphsPanel({ data, set, onPersistNow, activeUsers = [], currentUser = 
     if (viewMode !== "group" || !targetId || !totalWeeks) return;
     const groupLoads = graphOwnLoadsByGroup.get(String(graphTargetId)) || [];
     if (!groupLoads.length) return;
+    if(groupLoads.some(l=>l.sequenceId&&!l.graphLocked)){setImportMsg("Перед автографиком зафиксируйте графики последовательных этапов, чтобы сохранить их порядок.");return;}
     try {
       setSmartGraphResult(null);
       setImportMsg("Сохраняю данные перед серверным автографиком…");
@@ -10644,7 +10952,7 @@ function GraphsPanel({ data, set, onPersistNow, activeUsers = [], currentUser = 
   if (groups.length === 0) return <div className="section"><header className="section-head"><h1>Графики</h1></header><div className="notice">Сначала добавьте хотя бы одну группу в Списках.</div></div>;
 
   return <div className="section">
-    <header className="section-head"><h1>Графики</h1><p><b>График отвечает только за количество пар по неделям.</b> Переключение конкретной пары ОЧНО/ДО делается в «Расписании» и не пересчитывает график. Строку, которая уже устраивает, можно зафиксировать кнопкой «Зафиксировать»: автографик и любые автоматические перераспределения не изменят её недели и часы. В недельных ячейках показывается именно число пар; шаг ввода — 0,5 пары. Для потоковой строки цифра относится ко всему потоку один раз: 1 = одна общая пара, 2 = две общие пары. Очные потоки отображаются одной строкой с перечнем групп. Для подгрупп и ДО-потоков данные только справочные: значения автоматически не копируются, не сравниваются и не подсвечиваются. У подгруппы показывается связь с другой подгруппой той же группы по той же дисциплине и виду занятия, даже если преподаватель другой; у ДО-потока прямо в неделе дополнительно видно значение связанных подгрупп/групп этой недели. Автографик строит учебную последовательность: лекции запускают дисциплину, практики и лабораторные идут после начала лекций, обычные занятия распределяются по семестру без бессмысленного сгущения, а контрольные работы, зачёты и ЗчО ставятся после основной части своей дисциплины. Среди логичных вариантов первыми резервируются самые дефицитные преподаватели; при выборе недели учитывается их уже назначенный график по другим группам, чтобы не перегружать одну и ту же неделю.</p></header>
+    <header className="section-head"><h1>Графики</h1><p><b>Недельный норматив группы — 36 академических часов (подгруппа × 0,5).</b> <b>График отвечает только за количество пар по неделям.</b> Переключение конкретной пары ОЧНО/ДО делается в «Расписании» и не пересчитывает график. Строку, которая уже устраивает, можно зафиксировать кнопкой «Зафиксировать»: автографик и любые автоматические перераспределения не изменят её недели и часы. В недельных ячейках показывается именно число пар; шаг ввода — 0,5 пары. Для потоковой строки цифра относится ко всему потоку один раз: 1 = одна общая пара, 2 = две общие пары. Очные потоки отображаются одной строкой с перечнем групп. Для подгрупп и ДО-потоков данные только справочные: значения автоматически не копируются, не сравниваются и не подсвечиваются. У подгруппы показывается связь с другой подгруппой той же группы по той же дисциплине и виду занятия, даже если преподаватель другой; у ДО-потока прямо в неделе дополнительно видно значение связанных подгрупп/групп этой недели. Автографик строит учебную последовательность: лекции запускают дисциплину, практики и лабораторные идут после начала лекций, обычные занятия распределяются по семестру без бессмысленного сгущения, а контрольные работы, зачёты и ЗчО ставятся после основной части своей дисциплины. Среди логичных вариантов первыми резервируются самые дефицитные преподаватели; при выборе недели учитывается их уже назначенный график по другим группам, чтобы не перегружать одну и ту же неделю.</p></header>
     <div className="lists-toolbar graphs-toolbar-v2">
       <label className="graph-filter-label">Просмотр / назначение</label>
       <select value={viewMode} onChange={(e)=>setViewMode(e.target.value)} style={{width:"auto"}}>
@@ -10698,7 +11006,7 @@ function GraphsPanel({ data, set, onPersistNow, activeUsers = [], currentUser = 
     {totalWeeks===0 ? <div className="notice">Сначала задайте даты семестра во вкладке «Семестр».</div> : !graphHasSelection ? <div className="notice">{viewMode==="filter" ? "Выберите одну или несколько групп и/или преподавателя." : <>Нет доступных вариантов для просмотра по {modeLabel}.</>}</div> : (graphTargetPending || graphFilterPending) ? <div className="notice graph-target-loading"><Loader2 size={16} className="spin"/> Загружаю график…</div> : selectedLoads.length===0 ? <div className="notice">По выбранным фильтрам нагрузка не найдена.</div> : <>
       <div className="grid-wrap graphs-scroll"><table className="schedule-grid graphs-table"><thead><tr><th className="time-col">Дисциплина / нагрузка</th>{Array.from({length:totalWeeks}).map((_,i)=>{const n=i+1,par=parityForWeekNumber(config,n),cap=viewMode==="group"&&targetId?groupWeekCapacity(targetId,n):null;return <th key={n} className={`${par==="odd"?"gw-odd":"gw-even"}${cap?.overPairs?" graphs-week-over-head":""}${cap?.partialPractice?" graphs-week-partial-practice-head":""}${cap?.fullPractice?" graphs-week-full-practice-head":""}`} title={cap?.practiceBlockedDays?`Практика или экзаменационная неделя занимает ${cap.practiceBlockedDays} из ${cap.nominalDays} учебных дней. Доступно для занятий: ${cap.days}. Недельный лимит уменьшен до ${cap.capacityPairs*2} ак.ч.`:""}><div>{displayWeek(n)}</div><small>{par==="odd"?"чис.":"знам."}</small><div className="graphs-week-hours-head">{weekHourTotals[i]} ч.{cap?` / ${cap.capacityPairs*2}`:""}</div>{cap?.partialPractice?<small className="graphs-partial-practice-label">ПР частично</small>:cap?.fullPractice?<small className="graphs-partial-practice-label">{isGroupExamWeek(data,targetId,n)?"ЭКЗ":"ПР"}</small>:null}</th>})}<th>Всего</th><th>Часы</th><th>Расстановка</th></tr></thead>
       <tbody>{selectedLoads.map((l)=>{const over=overloadInfo(l),pairs=rowTotalPairs(l),limit=autoPairLimit(l),remaining=remainingLoadInfo(l);const loadStatusClass=remaining ? (remaining.remainingPairs < 0 ? "graph-load-row-over" : remaining.remainingPairs > 0 ? "graph-load-row-partial" : "graph-load-row-done") : "";const locked=graphRowLocked(l);return <tr key={l.id} className={`${over.length?"hours-over-row":""} ${loadStatusClass} ${locked?"graph-row-locked":""}`.trim()}>
-        <td className="time-col graphs-row-label"><div className="graphs-subject">{byId(subjects,l.subjectId)?.name||"—"}</div><div className="graphs-meta">{rowContext(l)}</div>{scarcityBadge(l)}{limit==null&&<div className="remote-note">Авто недоступно: часы не найдены в учебном плане.</div>}{over.length>0&&<div className="remote-warn">⚠️ Перебор часов: {over.join("; ")}</div>}</td>
+        <td className="time-col graphs-row-label"><div className="graphs-subject">{byId(subjects,l.subjectId)?.name||"—"}</div><div className="graphs-meta">{rowContext(l)}</div>{l.sequenceId&&<div className="remote-note">Этап {l.sequenceOrder} · {l.sequenceHours} ак.ч.</div>}{scarcityBadge(l)}{limit==null&&<div className="remote-note">Авто недоступно: часы не найдены в учебном плане.</div>}{over.length>0&&<div className="remote-warn">⚠️ Перебор часов: {over.join("; ")}</div>}</td>
         {Array.from({length:totalWeeks}).map((_,i)=>{const w=i+1,p=practiceForLoadWeek(l,w),exam=examBlocksLoadWeek(l,w),cellValue=effectiveCellValue(l,w),peer=graphPeerForCell(l,w),peerInfo=graphPeerHoursInfo(l,w);const practiceTitle=p?(p.fullWeek?`Практика занимает всю доступную учебную неделю. Обычные пары не ставятся.`:`Практика занимает ${p.blockedDays} из ${p.totalDays} доступных учебных дней. Осталось ${p.availableDays} дн. для обычных занятий; недельный лимит уменьшен.`):"";return <td key={w} className={`graphs-cell ${parityForWeekNumber(config,w)==="odd"?"gw-odd-cell":"gw-even-cell"}${exam?" exam-week-cell":""}${p?.fullWeek?" practice-week-cell":p?.partial?" practice-week-partial-cell":""}${peer?" graph-cell-peer-editing":""}`} title={practiceTitle||peer?practiceTitle||`${peer.name||peer.login||"Коллега"} сейчас редактирует эту ячейку`:exam?"Экзаменационная неделя. Обычные занятия не планируются.":graphCellHint(cellValue)}>{exam?<div className="practice-week-mark exam-week-mark">ЭКЗ</div>:p?<div className="practice-week-mark">{p.fullWeek?"ПР":"ПР част."}</div>:null}{peer&&<span className="graph-peer-initials" title={`${peer.name||peer.login||"Коллега"} сейчас редактирует`}>{graphPeerInitials(peer)}</span>}<GraphCellNumberInput disabled={exam || !!p?.fullWeek || locked} value={cellValue} onFocus={()=>announceGraphEditing(l,w,true)} onBlur={()=>announceGraphEditing(l,w,false)} onCommit={(next)=>setCell(l.id,w,next)}/>{peerInfo&&<div className="graphs-meta graph-cell-links" title={[...peerInfo.own,...peerInfo.remote].map((x)=>`${x.full}: ${String(x.weekValue).replace('.', ',')} пар на ${displayWeek(w)}-й неделе`).join(" · ")}>{peerInfo.own.map((x)=><span key={`own-${x.id}`} className="graph-cell-link-own">{x.short} — {String(x.weekValue).replace('.', ',')}</span>)}{peerInfo.remote.map((x)=><span key={`remote-${x.id}`} className="graph-cell-link-remote">{x.short} — {String(x.weekValue).replace('.', ',')}</span>)}</div>}</td>})}
         <td className="graphs-total">{String(pairs).replace('.', ',')} пар</td><td className={over.length?"hours-over":""}>{String(pairs*2).replace('.', ',')} ак.ч.</td>
         <td className="graph-row-actions">
@@ -10706,10 +11014,10 @@ function GraphsPanel({ data, set, onPersistNow, activeUsers = [], currentUser = 
             {graphModeOf(l)==="manual" ? "Вручную" : graphModeOf(l)==="smart" ? "Автографик" : graphModeOf(l)==="all" ? "Все недели" : graphModeOf(l)==="odd" ? "Нечётные" : graphModeOf(l)==="even" ? "Чётные" : "Авто"}
           </div>
           {locked && <div className="graph-lock-badge"><Lock size={12}/> График зафиксирован</div>}
-          <button className={`btn xs ${graphModeOf(l)==="auto"?"primary":"ghost"}`} disabled={locked || limit==null} onClick={()=>applyRowAuto(l.id,"auto")}>Авто</button>
-          <button className={`btn xs ${graphModeOf(l)==="all"?"primary":"ghost"}`} disabled={locked || limit==null} onClick={()=>applyRowAuto(l.id,"all")}>Все</button>
-          <button className={`btn xs ${graphModeOf(l)==="odd"?"primary":"ghost"}`} disabled={locked || limit==null} onClick={()=>applyRowAuto(l.id,"odd")}>Нечёт.</button>
-          <button className={`btn xs ${graphModeOf(l)==="even"?"primary":"ghost"}`} disabled={locked || limit==null} onClick={()=>applyRowAuto(l.id,"even")}>Чёт.</button>
+          <button className={`btn xs ${graphModeOf(l)==="auto"?"primary":"ghost"}`} disabled={locked || limit==null || !!l.sequenceId} onClick={()=>applyRowAuto(l.id,"auto")}>Авто</button>
+          <button className={`btn xs ${graphModeOf(l)==="all"?"primary":"ghost"}`} disabled={locked || limit==null || !!l.sequenceId} onClick={()=>applyRowAuto(l.id,"all")}>Все</button>
+          <button className={`btn xs ${graphModeOf(l)==="odd"?"primary":"ghost"}`} disabled={locked || limit==null || !!l.sequenceId} onClick={()=>applyRowAuto(l.id,"odd")}>Нечёт.</button>
+          <button className={`btn xs ${graphModeOf(l)==="even"?"primary":"ghost"}`} disabled={locked || limit==null || !!l.sequenceId} onClick={()=>applyRowAuto(l.id,"even")}>Чёт.</button>
           <button className={`btn xs ${locked?"warning":"ghost"}`} onClick={()=>toggleGraphLock(l.id)} title={locked?"Разблокировать строку графика":"Зафиксировать недели и часы этой строки"}>{locked?<><Unlock size={13}/> Разблокировать</>:<><Lock size={13}/> Зафиксировать</>}</button>
           <button className="icon-btn danger" disabled={locked} onClick={()=>clearWeeks(l.id)} title={locked?"Сначала разблокируйте строку":"Очистить и перейти в ручной режим"}><X size={13}/></button>
         </td>
@@ -11039,7 +11347,9 @@ function GroupGraphQuickModal({ data, groupId, currentWeek = 1, setGraphLoads, o
       const tb = String(typeById.get(String(b.typeId))?.name || "");
       const byType = ta.localeCompare(tb, "ru", { numeric: true, sensitivity: "base" });
       if (byType) return byType;
-      return Number(a.subgroup || 0) - Number(b.subgroup || 0);
+      const sub=Number(a.subgroup||0)-Number(b.subgroup||0);if(sub)return sub;
+      if(a.sequenceId||b.sequenceId){const c=String(a.sequenceId||"").localeCompare(String(b.sequenceId||""));if(c)return c;if(a.sequenceId)return Number(a.sequenceOrder)-Number(b.sequenceOrder);}
+      return 0;
     });
   }, [draftLoads, groupId, subjectById, typeById]);
 
@@ -11089,6 +11399,7 @@ function GroupGraphQuickModal({ data, groupId, currentWeek = 1, setGraphLoads, o
       const target = all.find((row) => String(row.id) === String(loadId));
       if (!target || target.graphLocked || isFullPracticeWeek(week)) return currentLoads;
       const n = Number(value);
+      const seqError=sequenceWeekError(all,target,week,n);if(seqError){setSaveMsg(seqError);return currentLoads;}
       const key = streamKey(target);
       const linked = key ? all.filter((row) => streamKey(row) === key) : [target];
       if (linked.some((row) => row.graphLocked)) return currentLoads;
@@ -11153,6 +11464,7 @@ function GroupGraphQuickModal({ data, groupId, currentWeek = 1, setGraphLoads, o
     </div>
     {totalWeeks <= 0 ? <div className="notice">Сначала задайте даты семестра.</div> : rows.length === 0 ? <div className="notice">Для группы нет строк нагрузки.</div> :
       <div className="group-graph-quick-scroll">
+        {Array.from({length:totalWeeks},(_,i)=>({w:i+1,h:rows.reduce((n,l)=>n+(Number(rawCellValue(l,i+1))||0)*(Number(l.subgroup)>0?1:2),0)})).filter(x=>x.h>36).map(x=><div key={x.w} className="notice">Неделя {displayWeek(x.w)}: {x.h} ак.ч. при лимите 36.</div>)}
         <table className="schedule-grid graphs-table group-graph-quick-table">
           <thead><tr><th className="time-col">Дисциплина / нагрузка</th>{Array.from({length: totalWeeks}, (_, i) => i + 1).map((w) => <th key={w} className={`${parityForWeekNumber(data.config,w)==="odd"?"gw-odd":"gw-even"}${Number(w)===Number(currentWeek)?" graph-current-week":""}`}><div>{displayWeek(w)}</div><small>{parityForWeekNumber(data.config,w)==="odd"?"чис.":"знам."}</small></th>)}<th>Всего</th></tr></thead>
           <tbody>{rows.map((load) => {
@@ -11163,7 +11475,7 @@ function GroupGraphQuickModal({ data, groupId, currentWeek = 1, setGraphLoads, o
             const linkedLocked = load.streamId && (draftLoads || []).filter((row) => streamKey(row) === streamKey(load)).some((row) => row.graphLocked);
             const locked = !!load.graphLocked || !!linkedLocked;
             return <tr key={load.id} className={locked ? "graph-row-locked" : ""}>
-              <td className="time-col graphs-row-label"><div className="graphs-subject">{subject}</div><div className="graphs-meta">{type}{subgroup ? ` · п/г ${subgroup}` : ""} · {teacher}{load.streamId ? " · поток" : ""}</div>{locked && <div className="graph-lock-badge"><Lock size={12}/> Зафиксировано</div>}</td>
+              <td className="time-col graphs-row-label"><div className="graphs-subject">{subject}</div><div className="graphs-meta">{type}{subgroup ? ` · п/г ${subgroup}` : ""} · {teacher}{load.streamId ? " · поток" : ""}</div>{load.sequenceId&&<div className="remote-note">Этап {load.sequenceOrder} · {load.sequenceHours} ак.ч.</div>}{locked && <div className="graph-lock-badge"><Lock size={12}/> Зафиксировано</div>}</td>
               {Array.from({length: totalWeeks}, (_, i) => i + 1).map((w) => {
                 const fullPractice = isFullPracticeWeek(w);
                 const val = rawCellValue(load, w);
@@ -12419,6 +12731,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
         if ((inst.allowedRoomIds || []).length && !inst.allowedRoomIds.includes(viewId)) return false;
         if (!(inst.roomType === "любая" || inst.roomType === room.typeId)) return false;
         if (inst.requiresComputer && !room.hasComputers) return false;
+        if(inst.requiresChalkboard&&!room.hasChalkboard)return false;
         if (inst.requiresArt && !room.isArtRoom) return false;
       }
 
@@ -12474,6 +12787,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
         if ((inst.allowedRoomIds || []).length && !inst.allowedRoomIds.includes(viewId)) return false;
         if (!(inst.roomType === "любая" || inst.roomType === room.typeId)) return false;
         if (inst.requiresComputer && !room.hasComputers) return false;
+        if(inst.requiresChalkboard&&!room.hasChalkboard)return false;
         if (inst.requiresArt && !room.isArtRoom) return false;
       }
       return true;
@@ -12606,7 +12920,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
             preferredRoomIds: teacher.preferredRoomIds || [],
             twoRooms: !!load.twoRooms,
             requiresComputer: !!subject.requiresComputerRoom,
-            requiresArt: !!subject.requiresArtRoom,
+            requiresArt: !!subject.requiresArtRoom, requiresChalkboard:!!subject.requiresChalkboard,
             requiredRoomTypeId: subject.requiredRoomTypeId || "",
             dedicatedRoomId: teacher.dedicatedRoomId || "",
           };
@@ -12778,7 +13092,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
           preferredRoomIds: teacher.preferredRoomIds || [],
           dedicatedRoomId: teacher.dedicatedRoomId || "",
           requiresComputer: !!subject.requiresComputerRoom,
-          requiresArt: !!subject.requiresArtRoom,
+          requiresArt: !!subject.requiresArtRoom, requiresChalkboard:!!subject.requiresChalkboard,
           requiredRoomTypeId: subject.requiredRoomTypeId || "",
         };
         additions.push(recovered);
@@ -15032,7 +15346,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
             preferredRoomIds:format==="remote"?[]:(teacher.preferredRoomIds||[]),
             twoRooms:format==="remote"?false:!!load.twoRooms,
             requiresComputer:format==="remote"?false:!!subject.requiresComputerRoom,
-            requiresArt:format==="remote"?false:!!subject.requiresArtRoom,
+            requiresArt:format==="remote"?false:!!subject.requiresArtRoom,requiresChalkboard:format!=="remote"&&!!subject.requiresChalkboard,
             requiredRoomTypeId:format==="remote"?"":(subject.requiredRoomTypeId||""),
             dedicatedRoomId:format==="remote"?"":(teacher.dedicatedRoomId||""),
             pairing:"none",
@@ -17810,6 +18124,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
     const effectiveRoomId = source.format === "remote" ? null : (roomId || null);
     if (source.format !== "remote" && !effectiveRoomId) return { ok:false, reason:"Выберите аудиторию" };
 
+    const newRuleConflict=assessmentPlacementConflict(data,source,dayNum,periodNum,[effectiveRoomId]);if(newRuleConflict)return newRuleConflict;
     const weeks = weekNumbersForInstance(data.config, source);
     const weekSet = new Set(weeks);
     const sourceGroupIds = new Set(streamGroups(source).map(String));
@@ -17918,7 +18233,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
       const otherA = assignmentMap?.[other.instId];
       if (!otherA || !belongsToGroup(other, gid)) continue;
       if (!visibleWeeksForAssignedOccurrence(data, other, otherA).includes(Number(week))) continue;
-      total += Number(other.subgroup || 0) > 0 ? 0.5 : 1;
+      if(!other.isScheduleEvent)total += (other.halfPair?0.5:1)*(Number(other.subgroup || 0)>0?0.5:1);
     }
     return total;
   };
@@ -17933,7 +18248,7 @@ function SchedulePanel({ data, set, onSaveAssessment, generating, generationStat
       const maxPairsPerDay = Number(dailyLoadRuleForGroup(data.config, group).maxPairs) || 5;
       for (const week of weekNumbersForInstance(data.config, inst)) {
         const days = manualGroupAvailableDaysForWeek(gid, week);
-        const capacityPairs = maxPairsPerDay * days;
+        const capacityPairs = Math.min(18, maxPairsPerDay * days);
         const factPairs = manualScheduledGroupPairsForWeek(gid, week, assignmentMap);
         if (factPairs - capacityPairs > 1e-9) {
           warnings.push({ groupName: group.name || 'Группа', week, factPairs, capacityPairs, overPairs: factPairs - capacityPairs });
@@ -20503,7 +20818,8 @@ ${check.reason || "Конфликт расписания"}
         const candidateRooms = (data.rooms || []).filter((room) => {
           if (inst.requiredRoomTypeId && room.typeId !== inst.requiredRoomTypeId) return false;
           if (inst.requiresComputer && !room.hasComputers) return false;
-          if (inst.requiresArt && !room.isArtRoom) return false;
+          if(inst.requiresChalkboard&&!room.hasChalkboard)return false;
+        if (inst.requiresArt && !room.isArtRoom) return false;
           return true;
         });
         for (const room of candidateRooms) {
@@ -20696,7 +21012,7 @@ ${check.reason || "Конфликт расписания"}
           if (inst.dedicatedRoomId && inst.dedicatedRoomId !== viewId) return false;
           const typeOk = inst.roomType === "любая" || inst.roomType === room?.typeId;
           const compOk = !inst.requiresComputer || room?.hasComputers;
-          const artOk = !inst.requiresArt || room?.isArtRoom;
+          const artOk = (!inst.requiresArt || room?.isArtRoom) && (!inst.requiresChalkboard || room?.hasChalkboard);
           if (!(typeOk && compOk && artOk)) return false;
         }
         // В подсказках показываем только реально свободных преподавателей.
@@ -22976,6 +23292,7 @@ th{background:#1E3A5F;color:#ffffff;}
               // аудитории: это приоритет авторасстановки, а не причина прятать кабинет.
               if (inst.requiredRoomTypeId && r.typeId !== inst.requiredRoomTypeId) return "Не подходит обязательный тип аудитории";
               if (inst.requiresComputer && !r.hasComputers) return "Нужна компьютерная аудитория";
+              if(inst.requiresChalkboard&&!r.hasChalkboard)return "Нужна меловая доска";
               if (inst.requiresArt && !r.isArtRoom) return "Нужен художественный кабинет";
               if (Number(inst.requiredCapacity || 0) > 0 && Number(r.capacity || 0) > 0 && Number(r.capacity || 0) < Number(inst.requiredCapacity || 0)) return `Вместимость ниже списка: ${r.capacity} из ${inst.requiredCapacity} (это не запрет)`;
               return "";
@@ -23275,6 +23592,7 @@ th{background:#1E3A5F;color:#ffffff;}
                     if(!r)return "Аудитория не найдена";
                     if(moveInst.requiredRoomTypeId&&r.typeId!==moveInst.requiredRoomTypeId)return "Не подходит обязательный тип";
                     if(moveInst.requiresComputer&&!r.hasComputers)return "Нужна компьютерная аудитория";
+                    if(moveInst.requiresChalkboard&&!r.hasChalkboard)return "Нужна меловая доска";
                     if(moveInst.requiresArt&&!r.isArtRoom)return "Нужен художественный кабинет";
                     if(Number(moveInst.requiredCapacity||0)>0&&Number(r.capacity||0)>0&&Number(r.capacity||0)<Number(moveInst.requiredCapacity||0))return `Мало мест: ${r.capacity} из ${moveInst.requiredCapacity}`;
                     return "";
@@ -23532,6 +23850,7 @@ th{background:#1E3A5F;color:#ffffff;}
                 if (inst.allowedRoomIds?.length && !inst.allowedRoomIds.includes(r.id)) continue;
                 if (!inst.allowedRoomIds?.length && inst.roomType !== "любая" && r.typeId !== inst.roomType) continue;
                 if (inst.requiresComputer && !r.hasComputers) continue;
+                if(inst.requiresChalkboard&&!r.hasChalkboard)continue;
                 if (inst.requiresArt && !r.isArtRoom) continue;
                 roomCandidates.push(r.id);
               }
@@ -25852,6 +26171,24 @@ function computeScheduleConflicts(data) {
   const maps = { groupMap, subjectMap, teacherMap, roomMap };
   const occ = scheduleOccurrences(data);
   const conflicts = findCalendarAndRoomConflicts(data, occ, groupMap, subjectMap, roomMap);
+  const weeklyTotals=new Map();
+  for(const l of data.loads||[]) for(let w=1;w<=totalSemesterWeeks(data.config);w++){
+    let pairs=(l.weekPattern||"perWeek")==="perWeek"?Number(l.weeklyPairs?.[w])||0:((l.weekPattern==="custom"?(l.customWeeks||[]).map(Number).includes(w):l.weekPattern==="odd"||l.weekPattern==="even"?parityForWeekNumber(data.config,w)===l.weekPattern:true)?Number(l.pairsPerWeek)||0:0);
+    if(!pairs)continue;
+    const key=l.groupId+"|"+w;weeklyTotals.set(key,(weeklyTotals.get(key)||0)+pairs*(Number(l.subgroup)>0?1:2));
+  }
+  for(const [key,h] of weeklyTotals)if(h>36){const [gid,w]=key.split("|");conflicts.push({kind:"hours",severity:"warning",groupId:gid,text:`${groupMap.get(gid)?.name||gid} · неделя ${displayWeek(Number(w))}: ${h} ак.ч. при лимите 36 (+${h-36})`});}
+  const sequenceLoads=new Map((data.loads||[]).map(l=>[String(l.id),l]));
+  const seqRanges=new Map();
+  for(const o of occ){
+    const teacher=teacherMap.get(o.teacherId);
+    if(o.inst.format!=="remote"&&teacherInPersonBlocked(teacher,o.a.day,o.a.period))conflicts.push({kind:"calendar",severity:"critical",date:o.date,text:`${teacher.name}: очное занятие запрещено`});
+    const l=sequenceLoads.get(String(o.inst.loadId||""));if(!l?.sequenceId)continue;
+    const t=o.date+"|"+String(o.a.period).padStart(3,"0");const key=l.sequenceId+"|"+l.sequenceOrder, r=seqRanges.get(key)||{l,min:t,max:t};if(t<r.min)r.min=t;if(t>r.max)r.max=t;seqRanges.set(key,r);
+  }
+  const ranges=[...seqRanges.values()];
+  for(const a of ranges)for(const b of ranges)if(a.l.sequenceId===b.l.sequenceId&&Number(a.l.sequenceOrder)<Number(b.l.sequenceOrder)&&a.max>=b.min)conflicts.push({kind:"calendar",severity:"critical",groupId:a.l.groupId,text:`Нарушен порядок этапов ${a.l.sequenceOrder} → ${b.l.sequenceOrder}: ${subjectMap.get(a.l.subjectId)?.name||""}`});
+
   const byDateSlot = new Map();
   for (const o of occ) {
     const key = `${o.date}|${Number(o.a.period)}`;
@@ -26599,6 +26936,13 @@ function reservedRoomConflict(data,inst,day,period,roomIds,weeks){
 }
 function assessmentPlacementConflict(data,inst,day,period,roomIds,weekOverride=0){
   if(!inst||!data?.config?.semesterStart)return null;
+  if(!inst.isScheduleEvent){
+    const teacher=(data.teachers||[]).find(t=>String(t.id)===String(inst.teacherId));
+    if(inst.format!=="remote"&&teacherInPersonBlocked(teacher,day,period))return {ok:false,reason:"Преподаватель может вести эту пару только дистанционно"};
+    if(inst.format!=="remote"&&(data.subjects||[]).find(x=>x.id===inst.subjectId)?.requiresChalkboard&&(roomIds||[]).filter(Boolean).some(id=>!data.rooms.find(r=>r.id===id)?.hasChalkboard))return {ok:false,reason:"Нужна аудитория с меловой доской"};
+    const row=(data.loads||[]).find(l=>l.id===inst.loadId);
+    if(row?.sequenceId&&teachingSequenceConflict(loadByIdIndex(data),inst,day,period,weekOverride?[Number(weekOverride)]:weekNumbersForInstance(data.config,inst),data.schedule?.assignment,new Map((data.schedule?.instances||[]).map(i=>[String(i.instId),i])),i=>weekNumbersForInstance(data.config,i)))return {ok:false,reason:"Нарушен порядок преподавателей в последовательной нагрузке"};
+  }
   const reserved=reservedRoomConflict(data,inst,day,period,roomIds,weekOverride?[Number(weekOverride)]:undefined);
   if(reserved)return reserved;
   const rooms=(roomIds||[]).filter(Boolean), groups=streamGroups(inst), teachers=instanceTeacherIds(inst).map(String);
@@ -33869,6 +34213,20 @@ input[type="text"], select { width: 100%; }
 .admin-entry-link { background: none; border: none; color: #C7CDD5; font-size: 10.5px; cursor: pointer; text-decoration: none; }
 .admin-entry-link:hover { color: var(--ink-soft); text-decoration: underline; }
 
+.fast-load-common { border:1px solid var(--border); border-radius:8px; padding:12px; }
+.fast-load-common h3 { margin:0 0 10px; }
+.fast-load-common details { margin-top:10px; border-top:1px solid var(--border); padding-top:8px; }
+.fast-load-common summary { cursor:pointer; font-weight:600; margin-bottom:8px; }
+.fast-load-field-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:10px; align-items:start; }
+.fast-load-field-grid > label, .fast-load-field-grid > .fast-load-field { display:flex; flex-direction:column; gap:4px; font-size:12px; min-width:0; }
+.fast-load-field-grid > label.fast-load-check { flex-direction:row; align-items:center; min-height:32px; }
+.fast-load-field-grid > label input:not([type=checkbox]), .fast-load-field-grid > label select { width:100%; min-width:0; }
+.fast-load-details { background:var(--surface, #f8fafc); padding:10px; border:1px solid var(--border); border-radius:8px; }
+.fast-load-details > button { margin-top:10px; }
+.fast-load-rows td { vertical-align:top; }
+.fast-load-modal { width:min(1250px,96vw) !important; max-width:96vw !important; }
+.fast-load-modal .table-wrap { min-height:170px; overflow:visible; }
+.fast-load-modal .ss-wrap { min-width:155px; }
 .avail-hint { font-size: 12.5px; color: var(--ink-soft); margin: 0 0 14px; line-height: 1.5; }
 .avail-grid { display: grid; gap: 4px; align-items: stretch; }
 .avail-cell { font-size: 11px; color: var(--ink-soft); text-align: center; padding: 2px; }
