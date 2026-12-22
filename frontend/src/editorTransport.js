@@ -6,7 +6,7 @@ const TAB_SECTIONS_MAP = {
   constraints: [],
   announcements: [],
   consultations: [],
-  lists: [],
+  lists: ["loads"],
   curriculum: [],
   substitutions: [],
   scenarios: [],

@@ -7572,6 +7572,7 @@ const LIST_SUBTABS = [
   { key: "rooms", label: "Аудитории", icon: MapPin },
   { key: "subjects", label: "Дисциплины", icon: BookOpen },
   { key: "streamTemplates", label: "Потоки", icon: Layers },
+  { key: "practiceTemplates", label: "Шаблоны практик", icon: BookOpen },
 ];
 
 
@@ -7623,6 +7624,7 @@ function ListsPanel({ data, set }) {
       </div>
 
       {sub === "streamTemplates" && <StreamTemplatesPanel data={data} set={set}/>}
+      {sub === "practiceTemplates" && <PracticeTemplatesPanel data={data} set={set}/>}
       {sub === "departments" && (
         <SimpleTable
           items={data.departments} setItems={set("departments")}
@@ -8116,6 +8118,7 @@ function SequenceLoadEditor({data,set,onClose}){
 }
 
 function FastLoadEditor({data,set,onClose}){
+  const [selectedStreamTemplate,setSelectedStreamTemplate]=useState("");
   const maxWeeks=totalSemesterWeeks(data.config);
   const [gids,setGids]=useState([]),[sequence,setSequence]=useState(false),[defaults,setDefaults]=useState(()=>fastLoadDefaults(data)),[start,setStart]=useState(Math.max(1,Math.min(maxWeeks||1,weekNumberOf(data.config.semesterStart,todayISO())||1))),[rows,setRows]=useState([{id:uid(),override:{}}]),[msg,setMsg]=useState(""),[expanded,setExpanded]=useState([]),[presetName,setPresetName]=useState(""),[bulkFields,setBulkFields]=useState(["typeId","format","roomType","allowedRoomIds","twoRooms","pairing","position","profileSubject","linkInPerson","linkRemote","coKey"]);
   const [presets,setPresets]=useState(()=>{try{const p=JSON.parse(localStorage.getItem("ktmu-fast-load-presets")||"[]");return Array.isArray(p)?p.filter(x=>x&&x.name&&x.settings):[];}catch{return [];}});
@@ -8168,8 +8171,8 @@ function FastLoadEditor({data,set,onClose}){
       <div className="fast-load-common">
         <h3>Группы и общие параметры</h3>
         <div className="fast-load-field-grid">
-          <div className="fast-load-field"><span>Группы</span><MultiFilterSelect emptyLabel="Не выбраны" label="Выбрать группы" options={groupOptions} values={gids} onChange={setGids}/></div>
-          <label>Выбрать группы по шаблону<select value="" onChange={e=>{const t=(data.config.streamTemplates||[]).find(x=>x.id===e.target.value);if(t)setGids(t.groupIds.filter(id=>data.groups.some(g=>g.id===id)));}}><option value="">Шаблон потока…</option>{(data.config.streamTemplates||[]).map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label>
+          <div className="fast-load-field"><span>Группы</span><MultiFilterSelect emptyLabel="Не выбраны" label="Выбрать группы" options={groupOptions} values={gids} onChange={v=>{setGids(v);setSelectedStreamTemplate("");}}/></div>
+          <label>Выбрать группы по шаблону<select value={selectedStreamTemplate} onChange={e=>{setSelectedStreamTemplate(e.target.value);const t=(data.config.streamTemplates||[]).find(x=>x.id===e.target.value);if(t)setGids(t.groupIds.filter(id=>data.groups.some(g=>g.id===id)));}}><option value="">Шаблон потока…</option>{(data.config.streamTemplates||[]).map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label>
           <label>Дисциплина по умолчанию<SearchableSelect value={defaults.subjectId} options={subjectOptions} onChange={v=>patchDefault("subjectId",v)} placeholder="Дисциплина"/></label>
           <label>Преподаватель по умолчанию<SearchableSelect value={defaults.teacherId} options={teacherOptions} onChange={v=>patchDefault("teacherId",v)} placeholder="Преподаватель"/></label>
           <label>Вид занятия по умолчанию{typeSelect(defaults.typeId,v=>patchDefault("typeId",v))}</label>
@@ -8200,22 +8203,256 @@ function FastLoadEditor({data,set,onClose}){
     </div>
   </Modal>;
 }
+// Разделение потока не изменяет часы, преподавателя, график и другие связи.
+function repartitionInPersonStream(rows, selectedIds, newId) {
+  const selected=new Set(selectedIds);
+  const oldIds=new Set(rows.filter(r=>selected.has(r.id)).map(r=>r.streamId).filter(Boolean));
+  const remaining=new Map();
+  for(const r of rows) if(!selected.has(r.id)&&oldIds.has(r.streamId)){
+    const list=remaining.get(r.streamId)||[];list.push(r);remaining.set(r.streamId,list);
+  }
+  const picked=rows.filter(r=>selected.has(r.id));
+  const patch=(r,list,id)=>({...r,streamId:list.length>1?id:"",streamGroupIds:list.length>1?[...new Set(list.filter(x=>x.id!==r.id).map(x=>x.groupId))]:[]});
+  return rows.map(r=>selected.has(r.id)?patch(r,picked,newId):oldIds.has(r.streamId)?patch(r,remaining.get(r.streamId)||[],r.streamId):r);
+}
+function repartitionRemoteStream(rows, selectedIds) {
+  const selected=new Set(selectedIds), byId=new Map(rows.map(r=>[r.id,r]));
+  const edges=new Map(rows.map(r=>[r.id,new Set()]));
+  for(const r of rows) for(const id of r.remoteSubgroupLoadIds||[]) {
+    const other=byId.get(id);
+    if(other&&r.subjectId===other.subjectId&&r.teacherId===other.teacherId&&r.typeId===other.typeId){edges.get(r.id).add(id);edges.get(id).add(r.id);}
+  }
+  const visited=new Set(), remainder=new Map();
+  for(const id of selected){
+    if(visited.has(id))continue;
+    const queue=[id], members=[];
+    while(queue.length){const cur=queue.pop();if(visited.has(cur)||!edges.has(cur))continue;visited.add(cur);members.push(cur);for(const n of edges.get(cur))queue.push(n);}
+    const rest=members.filter(x=>!selected.has(x));
+    for(const x of rest)remainder.set(x,rest.filter(y=>y!==x));
+  }
+  const chosen=rows.filter(r=>selected.has(r.id)).map(r=>r.id);
+  return rows.map(r=>selected.has(r.id)?{...r,remoteSubgroupLoadIds:chosen.filter(id=>id!==r.id)}:remainder.has(r.id)?{...r,remoteSubgroupLoadIds:remainder.get(r.id),...(remainder.get(r.id).length?{}:{mandatoryRemoteAssemblies:0})}:r);
+}
+function practiceTemplateFields(p){return {name:String(p.name||"").trim(),kind:p.kind||"учебная",teacherId:p.teacherId||"",note:p.note||""};}
+function practiceTemplateKey(p){return JSON.stringify(practiceTemplateFields(p));}
+function PracticeTemplatesPanel({data,set}){
+  const templates=data.config.practiceTemplates||[];
+  const [id,setId]=useState(""),[form,setForm]=useState({name:"",kind:"учебная",teacherId:"",note:""}),[msg,setMsg]=useState("");
+  const patch=(k,v)=>setForm(f=>({...f,[k]:v}));
+  const save=()=>{if(!form.name.trim()){setMsg("Укажите название практики.");return;}const target=id||uid();set("config")(c=>({...c,practiceTemplates:[...(c.practiceTemplates||[]).filter(x=>x.id!==target),{id:target,...practiceTemplateFields(form)}]}));setId(target);setMsg("Шаблон сохранён.");};
+  const restore=()=>{const existing=new Set(templates.map(practiceTemplateKey)),added=[];for(const p of data.practices||[]){if(!String(p.name||"").trim())continue;const key=practiceTemplateKey(p);if(existing.has(key))continue;existing.add(key);added.push({id:uid(),...practiceTemplateFields(p)});}if(added.length)set("config")(c=>({...c,practiceTemplates:[...(c.practiceTemplates||[]),...added]}));setMsg("Добавлено из назначенных практик: "+added.length);};
+  return <div className="table-wrap" style={{padding:16}}><h3>Шаблоны практик</h3><div className="quick-add-row">
+    <select value={id} onChange={e=>{const t=templates.find(x=>x.id===e.target.value);setId(t?.id||"");setForm(practiceTemplateFields(t||{}));}}><option value="">Новый шаблон</option>{templates.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select>
+    <input placeholder="Название практики" value={form.name} onChange={e=>patch("name",e.target.value)}/>
+    <select value={form.kind} onChange={e=>patch("kind",e.target.value)}>{["учебная","производственная","преддипломная"].map(k=><option key={k}>{k}</option>)}</select>
+    <SearchableSelect value={form.teacherId} onChange={v=>patch("teacherId",v)} options={[{value:"",label:"Не назначен"},...data.teachers.map(t=>({value:t.id,label:t.name}))]} placeholder="Руководитель"/>
+    <input value={form.note} onChange={e=>patch("note",e.target.value)} placeholder="Примечание"/>
+    <button className="btn primary sm" onClick={save}>Сохранить шаблон</button>
+    {id&&<button className="btn danger sm" onClick={()=>{if(!window.confirm("Удалить только шаблон? Назначенные практики сохранятся."))return;set("config")(c=>({...c,practiceTemplates:(c.practiceTemplates||[]).filter(t=>t.id!==id)}));setId("");setForm(practiceTemplateFields({}));}}>Удалить</button>}
+    </div><button className="btn ghost sm" style={{marginTop:10}} onClick={restore}>Создать шаблоны из назначенных практик</button>
+    {msg&&<div className="notice">{msg}</div>}
+    <table><thead><tr><th>Название</th><th>Вид</th><th>Руководитель</th><th>Примечание</th></tr></thead><tbody>{templates.map(t=><tr key={t.id}><td>{t.name}</td><td>{t.kind}</td><td>{data.teachers.find(x=>x.id===t.teacherId)?.name||"—"}</td><td>{t.note}</td></tr>)}</tbody></table>
+  </div>;
+}
+// Import only summary rows, not the auxiliary breakdown/sverka sheets.
+function streamImportText(v){return String(v??"").trim();}
+function streamImportNorm(v){return streamImportText(v).normalize("NFKC").toLowerCase().replace(/ё/g,"е").replace(/[‐‑‒–—−]/g,"-").replace(/\s+/g," ").trim();}
+function streamImportName(v){return streamImportNorm(v).replace(/\s*\.\s*/g,".").replace(/\s*-\s*/g,"-");}
+function streamImportKind(v){
+  const n=streamImportNorm(v);
+  return /лекц|^лек$|^лек\./.test(n)?"lecture":/практи|^пр$|^пр\./.test(n)?"practical":"";
+}
+function parseStreamImportSheets(sheets){
+  const out=[];
+  for(const sheet of sheets){
+    const rows=sheet.rows||[];
+    const headerIndex=rows.findIndex(r=>{
+      const h=r.map(streamImportNorm);
+      return h.some(x=>["поток","название потока","название шаблона","шаблон"].includes(x))&&h.some(x=>/^группа\s*\d+$/.test(x)||x==="группы"||x==="состав групп");
+    });
+    if(headerIndex<0)continue;
+    const h=rows[headerIndex].map(streamImportNorm);
+    const col=(...keys)=>h.findIndex(x=>keys.includes(x));
+    const nameCol=col("поток","название потока","название шаблона","шаблон");
+    const groupCols=h.map((x,i)=>/^группа\s*\d+$/.test(x)?i:-1).filter(i=>i>=0);
+    const groupsCol=col("группы","состав групп");
+    const subjectCol=col("дисциплина","предмет"),teacherCol=col("преподаватель"),kindCol=col("вид","вид занятия","тип занятия"),subCol=col("подгруппа","номер подгруппы","п/г");
+    for(let i=headerIndex+1;i<rows.length;i++){
+      const r=rows[i],get=idx=>idx<0?"":streamImportText(r[idx]);
+      const code=get(nameCol),displayName=get(col("название","название для списка"));
+      if(!code||/^не объединено$/i.test(code))continue;
+      // If numbered columns are present, "Групп" is just a total, never a name.
+      const groupNames=(groupCols.length?groupCols.map(get):get(groupsCol).split(/[,;\n]+/)).map(streamImportText).filter(Boolean);
+      if(!groupNames.length)continue;
+      let subject=get(subjectCol),subgroup=get(subCol)?Number(get(subCol)):0;
+      const suffix=subject.match(/[,;\s]+(?:п\s*\/\s*г|подгруппа)\s*№?\s*(\d+)\s*$/i);
+      if(suffix){subgroup=Number(suffix[1]);subject=subject.slice(0,suffix.index).trim();}
+      const rawKind=get(kindCol),kind=streamImportKind(rawKind||sheet.name);
+      const teacher=get(teacherCol);
+      const courseScope=!!(subject||teacher||rawKind||kind||subgroup||streamImportNorm(sheet.name).includes("подгрупп"));
+      const metadata=courseScope?{subject,teacher,kind,subgroup,hours:get(col("часов на группу","часы","часов")),semesters:get(col("семестры","семестр")),weeks:get(col("недель","недели")),note:get(col("примечание")),sourceSheet:sheet.name,sourceCode:code}:null;
+      const errors=[];
+      if(courseScope&&(!subject||!teacher||!kind))errors.push("не заполнена дисциплина, преподаватель или вид занятия");
+      if(!Number.isInteger(subgroup)||subgroup<0||(streamImportNorm(sheet.name).includes("подгрупп")&&!subgroup))errors.push("не указан корректный номер подгруппы");
+      out.push({code,displayName,groupNames:[...new Set(groupNames)],metadata,errors,source:sheet.name+" · "+(i+1)});
+    }
+  }
+  return out;
+}
+function streamTemplateImportKey(t){
+  const m=t.importScope;
+  return JSON.stringify([[...(t.groupIds||[])].map(String).sort(),m?[streamImportName(m.subject),streamImportName(m.teacher),m.kind,Number(m.subgroup||0)]:null,m?"":streamImportNorm(t.name)]);
+}
+function prepareStreamImport(entries,groups,templates){
+  const byName=new Map();
+  for(const g of groups){const k=streamImportName(g.name);const a=byName.get(k)||[];a.push(g);byName.set(k,a);}
+  const keys=new Set(templates.map(streamTemplateImportKey));
+  return entries.map((entry,index)=>{
+    const errors=[...entry.errors],groupIds=[];
+    for(const name of entry.groupNames){
+      const found=byName.get(streamImportName(name))||[];
+      if(found.length!==1){errors.push((found.length?"неоднозначная группа: ":"нет группы: ")+name);continue;}
+      groupIds.push(found[0].id);
+    }
+    const unique=[...new Set(groupIds)];
+    if(unique.length<2)errors.push("нужно минимум две разные группы");
+    const m=entry.metadata;
+    const name=entry.displayName||(m?entry.code+" · "+m.subject+" · "+m.teacher+(m.subgroup?" · п/г "+m.subgroup:""):entry.code);
+    const template={name,groupIds:unique,rejected:[],...(m?{importScope:m}:{})};
+    const key=streamTemplateImportKey(template);
+    const duplicate=!errors.length&&keys.has(key);
+    if(!errors.length&&!duplicate)keys.add(key);
+    return {...entry,index,template,errors,duplicate};
+  });
+}
+function streamImportedScopeMatches(t,l,data){
+  const m=t?.importScope;
+  if(!m)return true;
+  const subject=String(data.subjects.find(x=>x.id===l.subjectId)?.name||"").replace(/[,;\s]+(?:п\s*\/\s*г|подгруппа)\s*№?\s*\d+\s*$/i,"").trim();
+  const teacher=data.teachers.find(x=>x.id===l.teacherId)?.name;
+  const kind=streamImportKind(data.lessonTypes.find(x=>x.id===l.typeId)?.name);
+  return streamImportName(subject)===streamImportName(m.subject)&&streamImportName(teacher)===streamImportName(m.teacher)&&kind===m.kind&&Number(l.subgroup||0)===Number(m.subgroup||0);
+}
+async function readStreamImportFile(file){
+  if(/\.csv$/i.test(file.name)){
+    const parsed=Papa.parse(await file.text(),{skipEmptyLines:true});
+    return parseStreamImportSheets([{name:"CSV",rows:parsed.data}]);
+  }
+  const wb=XLSX.read(await file.arrayBuffer(),{type:"array"});
+  return parseStreamImportSheets(wb.SheetNames.map(name=>({name,rows:XLSX.utils.sheet_to_json(wb.Sheets[name],{header:1,defval:"",blankrows:true})})));
+}
+function streamFileHeaders(groupCount=4){
+  return ["Поток","Название","Преподаватель","Дисциплина","Вид занятия","Подгруппа","Часов на группу","Семестры","Недель","Примечание",...Array.from({length:groupCount},(_,i)=>"Группа "+(i+1))];
+}
+function streamFileExportRows(data){
+  const templates=data.config.streamTemplates||[];
+  const groupCount=Math.max(4,...templates.map(t=>(t.groupIds||[]).length));
+  const names=new Map(data.groups.map(g=>[g.id,g.name]));
+  const rows=templates.map(t=>{
+    const m=t.importScope||{};
+    const groupNames=(t.groupIds||[]).map(id=>names.get(id)||"Неизвестная группа ("+id+")");
+    return [m.sourceCode||t.name,t.name,m.teacher||"",m.subject||"",m.kind==="lecture"?"Лекция":m.kind==="practical"?"Практическое занятие":"",m.subgroup||"",m.hours||"",m.semesters||"",m.weeks||"",m.note||"",...Array.from({length:groupCount},(_,i)=>groupNames[i]||"")];
+  });
+  return {headers:streamFileHeaders(groupCount),rows};
+}
+function downloadStreamFileTemplate(){
+  downloadTemplate("shablon_potokov.xlsx",streamFileHeaders(),[["Л001","История — пример","Иванов И.И.","История","Лекция",0,36,2,18,"Замените данные примера","1-КПД-1","1-КПД-3","",""]]);
+}
+function exportStreamTemplates(data){
+  const {headers,rows}=streamFileExportRows(data);
+  downloadRowsXlsx("shablony_potokov.xlsx","Потоки",headers,rows);
+}
+function StreamImportPanel({data,set,onClose}){
+  const [rows,setRows]=useState([]),[checked,setChecked]=useState([]),[query,setQuery]=useState(""),[page,setPage]=useState(0),[message,setMessage]=useState(""),[busy,setBusy]=useState(false);
+  const pick=async file=>{
+    if(!file)return;setBusy(true);setMessage("");setRows([]);setChecked([]);setQuery("");setPage(0);
+    try{
+      const entries=await readStreamImportFile(file);
+      if(!entries.length){setMessage("Не найдены таблицы потоков. Нужны столбцы «Поток» и «Группа 1», «Группа 2» (или «Группы»).");return;}
+      const result=prepareStreamImport(entries,data.groups,data.config.streamTemplates||[]);
+      setRows(result);setChecked(result.filter(r=>!r.errors.length&&!r.duplicate).map(r=>r.index));
+    }catch(e){setMessage("Не удалось прочитать файл: "+(e.message||"неверный формат"));}
+    finally{setBusy(false);}
+  };
+  const valid=rows.filter(r=>!r.errors.length&&!r.duplicate);
+  const displayed=rows.filter(r=>!query||streamImportNorm([r.template.name,r.groupNames.join(" "),r.errors.join(" "),r.duplicate?"дубликат":"",r.source].join(" ")).includes(streamImportNorm(query)));
+  const maxPage=Math.max(0,Math.ceil(displayed.length/40)-1),curPage=Math.min(page,maxPage);
+  const commit=()=>{
+    const chosen=valid.filter(r=>checked.includes(r.index));
+    if(!chosen.length)return;
+    set("config")(c=>{
+      const existing=c.streamTemplates||[],keys=new Set(existing.map(streamTemplateImportKey)),added=[];
+      for(const r of chosen){const key=streamTemplateImportKey(r.template);if(keys.has(key))continue;keys.add(key);added.push({id:uid(),...r.template});}
+      return {...c,streamTemplates:[...existing,...added]};
+    });
+    onClose("Импортировано шаблонов: "+chosen.length+". Для назначения выберите шаблон и подтвердите совместимые нагрузки.");
+  };
+  return <div className="bulk-panel" style={{margin:"12px 0",padding:16}}>
+    <div className="quick-add-row"><b>Импорт потоков из файла</b><input type="file" accept=".xlsx,.xls,.csv" disabled={busy} onChange={e=>{pick(e.target.files[0]);e.target.value="";}}/>
+      <button className="btn ghost sm" onClick={downloadStreamFileTemplate}>Скачать шаблон Excel</button>
+      <button className="btn ghost sm" onClick={()=>onClose("")}>Закрыть</button></div>
+    <p className="avail-hint">Excel или CSV. Можно загрузить проверенную книгу с листами лекций, практических занятий и подгрупп. Служебные листы сверки не импортируются. Часы и семестры сохраняются для справки, нагрузки не создаются. Назначения и графики не меняются до ручного подтверждения.</p>
+    {busy&&<div className="notice">Читаю файл…</div>}{message&&<div className="notice">{message}</div>}
+    {!!rows.length&&<><div className="quick-add-row" style={{margin:"12px 0"}}><b>Строк: {rows.length} · готовы: {valid.length} · ошибки: {rows.filter(r=>r.errors.length).length} · дубликаты: {rows.filter(r=>r.duplicate).length}</b></div>
+      <div className="quick-add-row"><input placeholder="Поиск по потоку, группе, ошибке…" value={query} onChange={e=>{setQuery(e.target.value);setPage(0);}}/><button className="btn ghost sm" onClick={()=>setChecked(valid.map(r=>r.index))}>Выбрать все готовые</button><button className="btn ghost sm" onClick={()=>setChecked([])}>Снять выбор</button></div>
+      <div style={{overflowX:"auto",maxHeight:440,overflowY:"auto",marginTop:10}}><table><thead><tr><th>Импорт</th><th>Поток / дисциплина</th><th>Преподаватель / вид</th><th>Группы</th><th>Проверка</th></tr></thead><tbody>{displayed.slice(curPage*40,curPage*40+40).map(r=><tr key={r.index}>
+        <td><input type="checkbox" disabled={!!r.errors.length||r.duplicate} checked={checked.includes(r.index)} onChange={e=>setChecked(old=>e.target.checked?[...old,r.index]:old.filter(x=>x!==r.index))}/></td>
+        <td><b>{r.code}</b><div>{r.metadata?.subject||r.template.name}</div><small className="muted">{r.source}</small></td>
+        <td>{r.metadata?.teacher||"—"}<div>{r.metadata?.kind==="lecture"?"Лекция":r.metadata?.kind==="practical"?"Практическое":""}{r.metadata?.subgroup?" · п/г "+r.metadata.subgroup:""}{r.metadata?.hours?" · "+r.metadata.hours+" ак. ч.":""}</div></td>
+        <td>{r.groupNames.join(", ")}</td><td>{r.errors.length?<span style={{color:"#b91c1c"}}>{r.errors.join("; ")}</span>:r.duplicate?"Уже есть":"Готово"}</td>
+      </tr>)}</tbody></table></div>
+      <div className="quick-add-row" style={{marginTop:10}}><button className="btn ghost sm" disabled={curPage===0} onClick={()=>setPage(curPage-1)}>←</button><span>Страница {curPage+1} из {maxPage+1}</span><button className="btn ghost sm" disabled={curPage>=maxPage} onClick={()=>setPage(curPage+1)}>→</button><button className="btn primary sm" disabled={!checked.length} onClick={commit}>Импортировать выбранные ({checked.length})</button></div>
+    </>}
+  </div>;
+}
+
 function StreamTemplatesPanel({data,set}){
+  const [importOpen,setImportOpen]=useState(false),[templateQuery,setTemplateQuery]=useState("");
+  const [splitKeys,setSplitKeys]=useState([]);
   const templates=data.config.streamTemplates||[], [name,setName]=useState(""),[gids,setGids]=useState([]),[selected,setSelected]=useState(""),[manualStream,setManualStream]=useState(false),[candidateGroups,setCandidateGroups]=useState({}),[rejected,setRejected]=useState([]),[msg,setMsg]=useState("");
   const opts=[...data.groups].sort((a,b)=>a.name.localeCompare(b.name,"ru",{numeric:true})).map(g=>({value:g.id,label:g.name}));
-  const saveTemplate=()=>{if(!name.trim()||gids.length<2){setMsg("Укажите название и минимум две группы.");return;}const id=selected||uid();set("config")(c=>({...c,streamTemplates:[...(c.streamTemplates||[]).filter(t=>t.id!==id),{id,name:name.trim(),groupIds:gids,rejected:[]}]}));setSelected(id);setCandidateGroups({});setRejected([]);setMsg("Шаблон сохранён. Проверьте предложения ниже.");};
+  const saveTemplate=()=>{if(!name.trim()||gids.length<2){setMsg("Укажите название и минимум две группы.");return;}const id=selected||uid();set("config")(c=>({...c,streamTemplates:[...(c.streamTemplates||[]).filter(t=>t.id!==id),{...(c.streamTemplates||[]).find(t=>t.id===id),id,name:name.trim(),groupIds:gids,rejected:[]}]}));setSelected(id);setCandidateGroups({});setRejected([]);setMsg("Шаблон сохранён. Проверьте предложения ниже.");};
   const template=templates.find(t=>t.id===selected);
   const buckets=new Map();
-  if(template||manualStream)for(const l of data.loads){if(!(manualStream?(gids.length===0||gids.includes(l.groupId)):template.groupIds.includes(l.groupId))||l.sequenceId||l.streamId||(l.streamGroupIds||[]).length)continue;const key=JSON.stringify([l.subjectId,l.teacherId,l.typeId,Number(l.subgroup||0),l.format||"inperson"]);const list=buckets.get(key)||[];list.push(l);buckets.set(key,list);}
-  const proposals=[...buckets.entries()].filter(([k,ls])=>new Set(ls.map(l=>l.groupId)).size>=2&&new Set(ls.map(l=>l.groupId)).size===ls.length&&!rejected.includes(k)&&(manualStream||!(template?.rejected||[]).includes(k)));
-  const approve=(key,ls)=>{const ids=candidateGroups[key]||ls.map(l=>l.groupId), chosen=ls.filter(l=>ids.includes(l.groupId));if(chosen.length<2){setMsg("Для потока нужны минимум две группы.");return;}const rowIds=new Set(chosen.map(l=>l.id)),sid="stream_"+uid();set("loads")(prev=>prev.map(l=>rowIds.has(l.id)?{...l,streamId:sid,streamGroupIds:chosen.map(x=>x.groupId).filter(x=>x!==l.groupId)}:l));setMsg("Поток подтверждён. Графики участников сохранены.");};
-  const live=new Map();for(const l of data.loads)if(l.streamId){const a=live.get(l.streamId)||[];a.push(l);live.set(l.streamId,a);}
+  if(template||manualStream)for(const l of data.loads){if(!(manualStream?(gids.length===0||gids.includes(l.groupId)):template.groupIds.includes(l.groupId))||(!manualStream&&!streamImportedScopeMatches(template,l,data))||l.sequenceId||l.streamId||(l.streamGroupIds||[]).length||(l.remoteSubgroupLoadIds||[]).length)continue;const key=JSON.stringify([l.subjectId,l.teacherId,l.typeId,Number(l.subgroup||0),l.format||"inperson"]);const list=buckets.get(key)||[];list.push(l);buckets.set(key,list);}
+  const unmatchedImportedGroups=template?.importScope&&!manualStream?(template.groupIds||[]).filter(id=>![...buckets.values()].some(ls=>ls.some(l=>l.groupId===id))):[];
+  const proposals=[...buckets.entries()].filter(([k,ls])=>(ls.length>=2||splitKeys.includes(k))&&new Set(ls.map(l=>l.groupId)).size===ls.length&&!rejected.includes(k)&&(manualStream||!(template?.rejected||[]).includes(k)));
+  const approve=(key,ls)=>{
+    const ids=candidateGroups[key]||ls.map(l=>l.groupId), chosen=ls.filter(l=>ids.includes(l.groupId));
+    if(chosen.length<2){setMsg("Для потока нужны минимум две группы.");return;}
+    if(template?.importScope?.subgroup&&!manualStream&&!(chosen[0].format==="remote"||chosen[0].format==="auto")){setMsg("Очное объединение подгрупп разных групп не поддерживается. Проверьте формат нагрузки; для ДО можно подтвердить связку.");return;}
+    const rowIds=chosen.map(l=>l.id), remote=chosen[0].format==="remote"||chosen[0].format==="auto",sid="stream_"+uid();
+    set("loads")(prev=>remote?repartitionRemoteStream(prev,rowIds):repartitionInPersonStream(prev,rowIds,sid));
+    setSplitKeys(old=>[...new Set([...old,key])]);
+    setCandidateGroups(old=>{const next={...old};delete next[key];return next;});
+    setMsg("Поток подтверждён: "+chosen.length+" групп. Остальные доступны для нового потока. Нагрузки и графики сохранены.");
+  };
+  const live=new Map(), seenRemote=new Set();
+  for(const l of data.loads){
+    if(l.streamId){const a=live.get(l.streamId)||[];a.push(l);live.set(l.streamId,a);}
+    if(!seenRemote.has(l.id)){
+      const members=linkedRemoteLoadRows(data,l);
+      members.forEach(r=>seenRemote.add(r.id));
+      if(members.length>1)live.set("remote:"+members.map(r=>r.id).sort().join("|"),members);
+    }
+  }
+  const restoreStreams=()=>{
+    const key=ids=>[...new Set(ids)].sort().join("|"), existing=new Set(templates.map(t=>key(t.groupIds||[]))), added=[];
+    for(const ls of live.values()){
+      const groupIds=[...new Set(ls.map(l=>l.groupId))];if(groupIds.length<2||existing.has(key(groupIds)))continue;
+      existing.add(key(groupIds));added.push({id:uid(),name:groupIds.map(id=>data.groups.find(g=>g.id===id)?.name||id).join(" + "),groupIds,rejected:[]});
+    }
+    if(added.length)set("config")(c=>({...c,streamTemplates:[...(c.streamTemplates||[]),...added]}));
+    setMsg("Создано шаблонов из действующих потоков: "+added.length);
+  };
   const label=(arr,id)=>arr.find(x=>x.id===id)?.name||"—";
   return <div className="table-wrap" style={{padding:14}}>
-    <h3>Шаблоны объединения групп</h3><div className="quick-add-row"><select value={selected} onChange={e=>{const t=templates.find(t=>t.id===e.target.value);setSelected(t?.id||"");setManualStream(false);setName(t?.name||"");setGids(t?.groupIds||[]);setCandidateGroups({});setRejected([]);}}><option value="">Новый шаблон</option>{templates.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select><input placeholder="Название шаблона" value={name} onChange={e=>setName(e.target.value)}/><MultiFilterSelect label="Группы" options={opts} values={gids} onChange={setGids}/><button className="btn primary sm" onClick={saveTemplate}>Сохранить шаблон</button><button className="btn ghost sm" onClick={()=>{setManualStream(v=>!v);setCandidateGroups({});setRejected([]);}}>{manualStream?"Закрыть ручное объединение":"Добавить поток вручную"}</button>{template&&<button className="btn danger sm" onClick={()=>{if(!window.confirm("Удалить шаблон? Уже подтверждённые потоки сохранятся."))return;set("config")(c=>({...c,streamTemplates:(c.streamTemplates||[]).filter(t=>t.id!==selected)}));setSelected("");setName("");setGids([]);}}>Удалить шаблон</button>}</div>
+    <h3>Шаблоны объединения групп ({templates.length})</h3><div className="quick-add-row" style={{marginBottom:10}}><button className="btn primary sm" onClick={()=>setImportOpen(v=>!v)}>{importOpen?"Скрыть импорт":"Загрузить потоки из файла"}</button><button className="btn ghost sm" onClick={downloadStreamFileTemplate}>Скачать шаблон Excel</button><button className="btn ghost sm" disabled={!templates.length} onClick={()=>exportStreamTemplates(data)}>Выгрузить сохранённые шаблоны</button><input placeholder="Найти шаблон по названию или группе…" value={templateQuery} onChange={e=>setTemplateQuery(e.target.value)}/></div>{importOpen&&<StreamImportPanel data={data} set={set} onClose={message=>{setImportOpen(false);if(message)setMsg(message);}}/>}<div className="quick-add-row"><select value={selected} onChange={e=>{const t=templates.find(t=>t.id===e.target.value);setSelected(t?.id||"");setManualStream(false);setName(t?.name||"");setGids(t?.groupIds||[]);setCandidateGroups({});setRejected([]);}}><option value="">Новый шаблон</option>{templates.filter(t=>t.id===selected||!templateQuery||streamImportNorm(t.name+" "+(t.groupIds||[]).map(id=>label(data.groups,id)).join(" ")).includes(streamImportNorm(templateQuery))).map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select><input placeholder="Название шаблона" value={name} onChange={e=>setName(e.target.value)}/><MultiFilterSelect label="Группы" options={opts} values={gids} onChange={setGids}/><button className="btn primary sm" onClick={saveTemplate}>Сохранить шаблон</button><button className="btn ghost sm" onClick={()=>{setManualStream(v=>!v);setCandidateGroups({});setRejected([]);}}>{manualStream?"Закрыть ручное объединение":"Добавить поток вручную"}</button>{template&&<button className="btn danger sm" onClick={()=>{if(!window.confirm("Удалить шаблон? Уже подтверждённые потоки сохранятся."))return;set("config")(c=>({...c,streamTemplates:(c.streamTemplates||[]).filter(t=>t.id!==selected)}));setSelected("");setName("");setGids([]);}}>Удалить шаблон</button>}</div>
+    <button className="btn ghost sm" style={{marginTop:10}} onClick={restoreStreams}>Создать шаблоны из назначенных потоков</button>
     {msg&&<div className="notice">{msg}</div>}
-    {(template||manualStream)&&<><h3>{manualStream?"Ручное объединение":"Предлагаемые потоки"} ({proposals.length})</h3><p className="avail-hint">Предлагаются только строки с одинаковыми дисциплиной, преподавателем, видом занятия, подгруппой и форматом. Уже объединённые строки не затрагиваются.</p>{proposals.map(([key,ls])=><div key={key} style={{padding:10,borderBottom:"1px solid #ddd"}}><b>{label(data.subjects,ls[0].subjectId)} · {label(data.teachers,ls[0].teacherId)} · {label(data.lessonTypes,ls[0].typeId)}</b><div className="quick-add-row">{ls.map(l=><label key={l.id}><input type="checkbox" checked={(candidateGroups[key]||ls.map(x=>x.groupId)).includes(l.groupId)} onChange={e=>setCandidateGroups(old=>{const cur=old[key]||ls.map(x=>x.groupId);return {...old,[key]:e.target.checked?[...cur,l.groupId]:cur.filter(x=>x!==l.groupId)};})}/>{label(data.groups,l.groupId)}</label>)}<button className="btn primary sm" onClick={()=>approve(key,ls)}>Подтвердить</button><button className="btn ghost sm" onClick={()=>{setRejected(old=>[...old,key]);if(!manualStream)set("config")(c=>({...c,streamTemplates:(c.streamTemplates||[]).map(t=>t.id===selected?{...t,rejected:[...new Set([...(t.rejected||[]),key])]}:t)}));}}>Не объединять</button></div></div>)}</>}
-    <h3>Назначенные потоки ({live.size})</h3><table><thead><tr><th>Дисциплина</th><th>Преподаватель</th><th>Группы</th><th/></tr></thead><tbody>{[...live].map(([sid,ls])=><tr key={sid}><td>{label(data.subjects,ls[0].subjectId)}</td><td>{label(data.teachers,ls[0].teacherId)}</td><td>{[...new Set(ls.flatMap(l=>[l.groupId,...(l.streamGroupIds||[])]))].map(id=>label(data.groups,id)).join(", ")}</td><td><button className="btn ghost sm" onClick={()=>{if(window.confirm("Разъединить этот поток? Часы и недельные графики сохранятся."))set("loads")(prev=>prev.map(l=>l.streamId===sid?{...l,streamId:"",streamGroupIds:[]}:l));}}>Разъединить</button></td></tr>)}</tbody></table>
+    {template?.importScope&&!manualStream&&<div className="notice">{template.importScope.kind==="lecture"?"Лекция":"Практическое занятие"} · {template.importScope.subject} · {template.importScope.teacher}{template.importScope.subgroup?" · п/г "+template.importScope.subgroup:""}{template.importScope.hours?" · "+template.importScope.hours+" ак. ч. на группу":""}{template.importScope.semesters?" · семестры "+template.importScope.semesters:""}{template.importScope.note&&<div>{template.importScope.note}</div>}{unmatchedImportedGroups.length>0&&<div>Нет свободных совпадающих нагрузок: {unmatchedImportedGroups.map(id=>label(data.groups,id)).join(", ")}.</div>}{!proposals.length&&<div>Нет свободных совпадающих строк нагрузки. Проверьте дисциплину, преподавателя, вид и подгруппу или уже назначенный поток.</div>}</div>}
+    {(template||manualStream)&&<><h3>{manualStream?"Ручное объединение":"Предлагаемые потоки"} ({proposals.length})</h3><p className="avail-hint">Предлагаются только строки с одинаковыми дисциплиной, преподавателем, видом занятия, подгруппой и форматом. Отметьте только нужные группы и подтвердите поток. Остальные останутся в списке для следующего объединения. Уже объединённые строки можно изменить в нагрузках.</p>{proposals.map(([key,ls])=><div key={key} style={{padding:10,borderBottom:"1px solid #ddd"}}><b>{label(data.subjects,ls[0].subjectId)} · {label(data.teachers,ls[0].teacherId)} · {label(data.lessonTypes,ls[0].typeId)} · {ls[0].format==="remote"?"ДО":ls[0].format==="auto"?"ДО-часть":"очно"} · {ls.length} доступно</b><div className="quick-add-row">{ls.map(l=><label key={l.id}><input type="checkbox" checked={(candidateGroups[key]||ls.map(x=>x.groupId)).includes(l.groupId)} onChange={e=>setCandidateGroups(old=>{const cur=old[key]||ls.map(x=>x.groupId);return {...old,[key]:e.target.checked?[...cur,l.groupId]:cur.filter(x=>x!==l.groupId)};})}/>{label(data.groups,l.groupId)}</label>)}{ls.length===1?<span className="muted">Остаток — отдельная нагрузка; можно присоединить к другому потоку вручную.</span>:<button className="btn primary sm" onClick={()=>approve(key,ls)} disabled={ls.filter(l=>(candidateGroups[key]||ls.map(x=>x.groupId)).includes(l.groupId)).length<2}>Подтвердить выбранные</button>}<button className="btn ghost sm" onClick={()=>{setRejected(old=>[...old,key]);if(!manualStream)set("config")(c=>({...c,streamTemplates:(c.streamTemplates||[]).map(t=>t.id===selected?{...t,rejected:[...new Set([...(t.rejected||[]),key])]}:t)}));}}>Не объединять</button></div></div>)}</>}
+    <h3>Назначенные потоки ({live.size})</h3><table><thead><tr><th>Дисциплина</th><th>Преподаватель</th><th>Группы</th><th/></tr></thead><tbody>{[...live].map(([sid,ls])=><tr key={sid}><td>{label(data.subjects,ls[0].subjectId)} <small className="muted">{sid.startsWith("remote:")?"ДО":"очно"}</small></td><td>{label(data.teachers,ls[0].teacherId)}</td><td>{[...new Set(ls.flatMap(l=>[l.groupId,...(l.streamGroupIds||[])]))].map(id=>label(data.groups,id)).join(", ")}</td><td><button className="btn ghost sm" onClick={()=>{if(window.confirm("Разъединить этот поток? Часы и недельные графики сохранятся."))set("loads")(prev=>sid.startsWith("remote:")?prev.map(l=>ls.some(r=>r.id===l.id)?{...l,remoteSubgroupLoadIds:[],mandatoryRemoteAssemblies:0}:l):prev.map(l=>l.streamId===sid?{...l,streamId:"",streamGroupIds:[]}:l));}}>Разъединить</button></td></tr>)}</tbody></table>
   </div>;
 }
 
@@ -8397,7 +8634,7 @@ function LoadsPanel({ data, set, openStreamLoadId = "", onStreamRequestHandled =
 
   const openStreamModal = (loadId) => {
     const load = loads.find((l) => l.id === loadId);
-    setStreamPending(load?.streamGroupIds || []);
+    setStreamPending(load?streamCluster(load).filter(r=>r.id!==load.id).map(r=>r.groupId):[]);
     setStreamModalLoadId(loadId);
   };
   useEffect(() => {
@@ -8424,6 +8661,7 @@ function LoadsPanel({ data, set, openStreamLoadId = "", onStreamRequestHandled =
     const selectedGroupIds = [...new Set([anchor.groupId, ...streamPending].filter(Boolean))];
     const selectedRows = loads.filter((row) =>
       selectedGroupIds.includes(row.groupId) &&
+      !row.sequenceId && (row.format||"inperson")!=="remote" &&
       row.subjectId === anchor.subjectId &&
       row.teacherId === anchor.teacherId &&
       row.typeId === anchor.typeId &&
@@ -8441,29 +8679,11 @@ function LoadsPanel({ data, set, openStreamLoadId = "", onStreamRequestHandled =
       return;
     }
 
-    const selectedIds = new Set(selectedRows.map((row) => row.id));
-    const oldStreamIds = new Set(selectedRows.map((row) => row.streamId).filter(Boolean));
-    if (anchor.streamId) oldStreamIds.add(anchor.streamId);
-
-    // Если сняты все дополнительные галочки — это явное удаление потока.
-    const streamId = selectedGroupIds.length > 1
-      ? (anchor.streamId || `${practicalWholeGroup ? "practical_stream" : "stream"}_${uid()}`)
-      : "";
-
-    setLoads((prev) => prev.map((row) => {
-      if (selectedIds.has(row.id)) {
-        return {
-          ...row,
-          streamId,
-          streamGroupIds: streamId ? selectedGroupIds.filter((gid) => gid !== row.groupId) : [],
-          canBeRemote: anchor.canBeRemote,
-          format: anchor.format || "inperson",
-          remotePercent: Number(anchor.remotePercent) || 0,
-        };
-      }
-      if (row.streamId && oldStreamIds.has(row.streamId)) return { ...row, streamId: "", streamGroupIds: [] };
-      return row;
-    }));
+    if(selectedRows.length!==resolvedGroups.size){window.alert("В одной из групп несколько одинаковых строк нагрузки. Уточните назначение перед объединением.");return;}
+    const selectedIds=selectedRows.map(r=>r.id);
+    // Новый идентификатор нужен, чтобы оставшиеся группы старого потока не
+    // склеились с выбранным составом при следующей загрузке/расчёте.
+    setLoads(prev=>repartitionInPersonStream(prev,selectedIds,"stream_"+uid()));
     setStreamModalLoadId(null);
   };
   const clearStream = (loadId) => {
@@ -8485,19 +8705,10 @@ function LoadsPanel({ data, set, openStreamLoadId = "", onStreamRequestHandled =
     if (!anchor) return setRemoteSubgroupModalLoadId(null);
     const selected = [...new Set([anchor.id, ...remoteSubgroupPending])];
     const selectedSet = new Set(selected);
-    // Разрываем прежние ДО-связки у ВСЕХ выбранных участников, чтобы одна
-    // подгруппа не могла одновременно оказаться в двух разных общих ДО-сборках.
-    const affected = new Set(selected);
-    for (const row of loads) {
-      if (selectedSet.has(row.id)) (row.remoteSubgroupLoadIds || []).forEach((id) => affected.add(id));
-    }
-    let next = loads.map((row) => ({
-      ...row,
-      remoteSubgroupLoadIds: (row.remoteSubgroupLoadIds || []).filter((id) => !affected.has(id)),
-    }));
-    next = next.map((row) => selectedSet.has(row.id) ? { ...row, remoteSubgroupLoadIds: selected.filter((id) => id !== row.id) } : row);
+    // Остаток каждого прежнего потока остаётся отдельной связкой.
+    let next = repartitionRemoteStream(loads,selected);
     // Количество обязательных сборок относится ко всей ДО-связке.
-    const count = Math.max(0, Math.round(Number(anchor.mandatoryRemoteAssemblies) || 0));
+    const count = selected.length>1?Math.max(0, Math.round(Number(anchor.mandatoryRemoteAssemblies) || 0)):0;
     const anchorFormat = anchor.format || "inperson";
     const anchorRemotePercent = Math.max(0, Math.min(100, Number(anchor.remotePercent) || 0));
     next = next.map((row) => {
@@ -8663,7 +8874,7 @@ function LoadsPanel({ data, set, openStreamLoadId = "", onStreamRequestHandled =
       : isLectureLoad(load)
         ? loads.filter((other) => other.id !== load.id && other.subjectId === load.subjectId && other.teacherId === load.teacherId && other.typeId === load.typeId && Number(other.subgroup||0) === Number(load.subgroup||0) && sameStreamStudyStage(byIdLocal(groups, other.groupId), pg))
         : loads.filter((other) => other.id !== load.id && other.subjectId === load.subjectId && other.typeId === load.typeId && Number(other.subgroup||0) === Number(load.subgroup||0) && sameStreamStudyStage(byIdLocal(groups, other.groupId), pg));
-    return exactRows.map((row) => ({ row, group: byIdLocal(groups, row.groupId) })).filter((x) => x.group);
+    return exactRows.filter(row=>row.groupId!==load.groupId&&!row.sequenceId&&(row.format||"inperson")!=="remote").map((row) => ({ row, group: byIdLocal(groups, row.groupId) })).filter((x) => x.group);
   };
   const practicalAssemblyCompatibleLoads = (load) => {
     if (!load) return [];
@@ -9515,6 +9726,7 @@ function LoadsPanel({ data, set, openStreamLoadId = "", onStreamRequestHandled =
               {(isPracticalLoad(load) || isLectureLoad(load)) && streamCandidateGroups(load).length === 0 && <div className="empty-row">Нет строки нагрузки для другой группы с этой дисциплиной, преподавателем и видом занятия на эквивалентном этапе обучения. Направление может отличаться. Проверь базу поступления/срок программы и наличие такой строки нагрузки у второй группы.</div>}
               {!isPracticalLoad(load) && !isLectureLoad(load) && groups.length <= 1 && <div className="empty-row">Нет других групп</div>}
             </div>
+            <p className="avail-hint">Выбрано групп: {1+streamPending.length}. Неотмеченные группы не удаляются: остаток прежнего потока сохраняется отдельным объединением, одиночная группа остаётся самостоятельной нагрузкой.</p>
             {streamPending.length > 0 && (
               <p className="stream-confirm-text">
                 ⚠️ Подтверждая, вы разрешаете группам «{primaryGroup}» и {streamPending.map((id) => byIdLocal(groups, id)?.name).filter(Boolean).join(", ")} иметь эту пару одновременно.
@@ -9624,7 +9836,7 @@ function LoadsPanel({ data, set, openStreamLoadId = "", onStreamRequestHandled =
               })}
               {candidates.length === 0 && <div className="empty-row">Нет совместимых групп или подгрупп для ДО-связки</div>}
             </div>
-            <p className="stream-confirm-text">В общей ДО-паре: {1 + remoteSubgroupPending.length} участников (группы/подгруппы).</p>
+            <p className="stream-confirm-text">В общей ДО-паре: {1 + remoteSubgroupPending.length} участников (группы/подгруппы). Остальные участники прежних связок сохраняют отдельные потоки.</p>
             <div className="inspect-actions">
               <button className="btn ghost sm" onClick={() => setRemoteSubgroupModalLoadId(null)}>Отмена</button>
               <button className="btn primary sm" onClick={confirmRemoteSubgroupLink}>Сохранить совмещение ДО</button>
@@ -27776,6 +27988,7 @@ function EventsRegistry({data,set,onCellPatch}) {
 }
 
 function PracticesPanel({ data, set, onCellPatch }) {
+  const [practiceTemplateId,setPracticeTemplateId]=useState("");
   const { groups, teachers, rooms } = data;
   const [form, setForm] = useState({ groupId: "", kind: "учебная", name: "", teacherId: "", roomId: "", dateStart: todayISO(), dateEnd: todayISO(), note: "" });
   const [importMsg,setImportMsg]=useState("");
@@ -27983,7 +28196,11 @@ function PracticesPanel({ data, set, onCellPatch }) {
       </div>
       <div className="muted" style={{marginTop:6}}>Показано: {practices.length} из {allPractices.length}</div>
     </div>
-    <div className="bulk-panel"><div className="retake-form-grid">
+    <div className="bulk-panel">
+      <div className="quick-add-row" style={{marginBottom:10}}>
+        <select value={practiceTemplateId} onChange={e=>{setPracticeTemplateId(e.target.value);const t=(data.config.practiceTemplates||[]).find(x=>x.id===e.target.value);if(t)setForm(f=>({...f,...practiceTemplateFields(t)}));}}><option value="">Выбрать шаблон практики…</option>{(data.config.practiceTemplates||[]).map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select>
+        <button className="btn ghost sm" disabled={!String(form.name||"").trim()} onClick={()=>{const fields=practiceTemplateFields(form),old=(data.config.practiceTemplates||[]).find(t=>practiceTemplateKey(t)===practiceTemplateKey(fields));if(old){setPracticeTemplateId(old.id);return;}const id=uid();set("config")(c=>({...c,practiceTemplates:[...(c.practiceTemplates||[]),{id,...fields}]}));setPracticeTemplateId(id);}}>Сохранить как шаблон</button>
+      </div><div className="retake-form-grid">
       <SearchableSelect value={form.groupId} onChange={(v)=>setForm((f)=>({...f,groupId:v}))} options={groups.map((g)=>({value:g.id,label:g.name}))} placeholder="Группа…"/>
       <select value={form.kind} onChange={(e)=>setForm((f)=>({...f,kind:e.target.value}))}><option value="учебная">учебная практика</option><option value="производственная">производственная практика</option><option value="преддипломная">преддипломная практика</option></select>
       <input value={form.name||""} onChange={(e)=>setForm((f)=>({...f,name:e.target.value}))} placeholder="Название практики (вручную)…"/>
@@ -29230,9 +29447,9 @@ const TAB_SAVE_KEYS = {
   constraints: ["config"],
   announcements: ["announcements", "publicIntroText"],
   consultations: ["consultations"],
-  lists: ["groups","teachers","rooms","subjects","lessonTypes","specialties","employmentTypes"],
+  lists: ["groups","teachers","rooms","subjects","lessonTypes","specialties","employmentTypes","config","loads"],
   curriculum: ["curriculumPlan"],
-  loads: ["loads"],
+  loads: ["loads","config"],
   graphs: ["loads","graphState"],
   schedule: ["schedule","loads","groupDayBlocks","groupSlotBlocks","groupDayFreezes","groupScheduleFreezes"], // v1489: saved atomically, field/group/slot level
   // v1863: substitutions are date overlays; editing/cancelling them does not
@@ -29246,7 +29463,7 @@ const TAB_SAVE_KEYS = {
   retakes: ["retakes"],
   attestation: ["interimAssessments","debtLiquidations","examWeeks"],
   scheduleAssessment: ["interimAssessments"],
-  practices: ["practices"],
+  practices: ["practices","config"],
   events: [],
   conflicts: ["schedule","loads"],
   bulkEdit: ["schedule","loads","groups","teachers","rooms","subjects"],
@@ -30001,6 +30218,7 @@ export default function App() {
             const next = { ...(cur || {}) };
             if (latestScopeRevision === revision) {
               next.loads = mergedProject.loads || cur?.loads || [];
+              next.config = mergedProject.config || cur?.config;
               next.changeHistory = mergedProject.changeHistory || cur?.changeHistory || [];
               next._syncMeta = mergedProject._syncMeta || cur?._syncMeta;
               // ВАЖНО: next.schedule намеренно остаётся текущим локальным.
